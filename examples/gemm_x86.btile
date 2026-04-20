@@ -1,0 +1,30 @@
+/* GEMM — x86 AVX2 backend.  f32.  Tile: M_tile=8, N_tile=64, K_tile=16.
+ * reg tile<f32,8,64> → __m256 acc[8][8]  (8 AVX2 vectors per row)
+ * Launch: gemm(A, B, C, M, N, K, N/64, M/8, 1, tid, nthr)
+ */
+__kernel void gemm(
+    global f32 *A,
+    global f32 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 8;
+    i32 bn = block_x() * 64;
+
+    shared tile<f32,  8, 16> sA;
+    shared tile<f32, 16, 64> sB;
+    reg    tile<f32,  8, 64> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 16) {
+        for (i32 r = 0; r < 8; r = r + 1)
+            for (i32 c = 0; c < 16; c = c + 1)
+                sA[r][c] = A[(bm + r) * K + k + c];
+        for (i32 r = 0; r < 16; r = r + 1)
+            for (i32 c = 0; c < 64; c = c + 1)
+                sB[r][c] = B[(k + r) * N + bn + c];
+
+        mma(acc, sA, sB);
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

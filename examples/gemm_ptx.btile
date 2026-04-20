@@ -1,0 +1,31 @@
+/* GEMM for PTX/CUDA backend.  BM=16, BN=16, BK=16.
+ * One warp per block; wmma 16×16×16 tensor core fragment.
+ * Launch: grid=(N/16, M/16, 1), block=(32, 1, 1).
+ */
+__kernel void gemm_ptx(
+    global f16 *A,   /* [M][K] */
+    global f16 *B,   /* [K][N] */
+    global f32 *C,   /* [M][N] */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 16;
+    i32 bn = block_x() * 16;
+    i32 tx = thread_x();   /* 0..31 */
+
+    shared tile<f16, 16, 16> sA;
+    shared tile<f16, 16, 16> sB;
+    reg tile<f32, 16, 16> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 16) {
+        /* sA[16][16]: 256 elems, lane tx covers stride-32 indices */
+        for (i32 e = tx; e < 256; e = e + 32)
+            sA[e / 16][e % 16] = A[(bm + e / 16) * K + k + e % 16];
+        for (i32 e = tx; e < 256; e = e + 32)
+            sB[e / 16][e % 16] = B[(k + e / 16) * N + bn + e % 16];
+        barrier();
+        mma(acc, sA, sB);
+        barrier();
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

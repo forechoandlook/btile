@@ -1,0 +1,29 @@
+/* Same as gemm.btile, all operands in f16.
+ * Launch: grid = (N/8, M/8), threadgroup = (32, 1).
+ */
+
+__kernel void gemm_f16(global f16 *A, global f16 *B, global f16 *C,
+                       i32 M, i32 N, i32 K) {
+    i32 bm = block_y() * 8;
+    i32 bn = block_x() * 8;
+    i32 tx = thread_x();
+
+    shared tile<f16, 8, 8> sA;
+    shared tile<f16, 8, 8> sB;
+    reg    tile<f16, 8, 8> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 8) {
+        i32 r0 = tx / 8;
+        i32 c0 = tx % 8;
+        sA[r0    ][c0] = A[(bm + r0    ) * K + (k + c0)];
+        sA[r0 + 4][c0] = A[(bm + r0 + 4) * K + (k + c0)];
+        sB[r0    ][c0] = B[(k  + r0    ) * N + (bn + c0)];
+        sB[r0 + 4][c0] = B[(k  + r0 + 4) * N + (bn + c0)];
+
+        barrier();
+        mma(acc, sA, sB);
+        barrier();
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

@@ -1,0 +1,33 @@
+/* W4A16-style large GEMM for PTX backend.
+ * BM=32, BN=64, BK=16.  1 warp (32 threads) per block.
+ * acc is 2×4 grid of 16×16 wmma fragments = 32×64 output tile.
+ * Launch: grid=(N/64, M/32, 1), block=(32, 1, 1).
+ */
+__kernel void gemm_big_ptx(
+    global f16 *A,   /* [M][K] row-major */
+    global f16 *B,   /* [K][N] row-major */
+    global f32 *C,   /* [M][N] row-major */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 32;
+    i32 bn = block_x() * 64;
+    i32 tx = thread_x();   /* 0..31 */
+
+    shared tile<f16, 32, 16> sA;
+    shared tile<f16, 16, 64> sB;
+    reg tile<f32, 32, 64> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 16) {
+        /* sA[32][16] = 512 f16, 16 per lane */
+        for (i32 e = tx; e < 512; e = e + 32)
+            sA[e / 16][e % 16] = A[(bm + e / 16) * K + k + e % 16];
+        /* sB[16][64] = 1024 f16, 32 per lane */
+        for (i32 e = tx; e < 1024; e = e + 32)
+            sB[e / 64][e % 64] = B[(k + e / 64) * N + bn + e % 64];
+        barrier();
+        mma(acc, sA, sB);
+        barrier();
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

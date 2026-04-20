@@ -1,0 +1,128 @@
+/* Flash Attention v2 — single-head, f16 QKV, f32 accumulation.
+ *
+ * Algorithm (Dao et al. 2022).  Br=8, Bc=64, d=64.
+ * K pre-transposed: K_T[d][seq_len] so mma(s, sQ, sK) gives Q·K^T directly.
+ *
+ * Per K-tile:
+ *   mma(s, sQ, sK)                              S = Q·K^T  (f32 acc)
+ *   store(&s_tg[0][0], 64, s)                   dump S to threadgroup
+ *   -- row-wise max: simd_max across lanes --
+ *   -- rescale o_tg by exp(m_old - m_new) --
+ *   -- exp(scale·S - m_new) → p_tg (f16) --
+ *   -- l update via simd_sum --
+ *   load(p, &p_tg[0][0], 64)                    f16 probs → reg
+ *   mma(o, p, sV)                               O += P·V
+ *
+ * Row-level ops (max, exp, sum) use simd_max/simd_sum Metal builtins
+ * which pass through the btile parser unchanged.
+ * store/load with a threadgroup pointer work because simdgroup_store/load
+ * accept both device and threadgroup address-space pointers in MSL.
+ *
+ * Launch: grid = (seq_len/8, heads, batch),  threadgroup = (32, 1, 1).
+ * One simdgroup per threadgroup; scratch tiles are not sg-indexed.
+ *
+ * Shared memory:
+ *   sQ(1KB) + sK(8KB) + sV(8KB) + s_tg(2KB) + o_tg(2KB) + p_tg(1KB) = 22KB.
+ */
+
+__kernel void flash_attn(
+    global f16 *Q,       /* [seq_len][d]  queries                 */
+    global f16 *K_T,     /* [d][seq_len]  keys, pre-transposed    */
+    global f16 *V,       /* [seq_len][d]  values                  */
+    global f16 *Out,     /* [seq_len][d]  output                  */
+    i32 seq_len, i32 d,
+    f32 scale)           /* 1/sqrt(d_k)                           */
+{
+    i32 bq = block_x() * 8;
+    i32 tx = thread_x();   /* simd lane 0..31 */
+
+    shared tile<f16, 8,  64> sQ;
+    shared tile<f16, 64, 64> sK;    /* = K^T block [d_cols][Bc_rows] */
+    shared tile<f16, 64, 64> sV;
+
+    /* Threadgroup scratch for row-wise softmax work. */
+    shared tile<f32, 8, 64> s_tg;   /* score dump */
+    shared tile<f32, 8, 64> o_tg;   /* output acc dump */
+    shared tile<f16, 8, 64> p_tg;   /* probability dump (f16) */
+
+    reg tile<f32, 8, 64> o = 0;
+
+    /* Running per-row stats: one entry per Br=8 rows. */
+    f32 m[8];    /* running row-max */
+    f32 l[8];    /* running row normaliser */
+    for (i32 i = 0; i < 8; i = i + 1) { m[i] = -1e38f; l[i] = 0.0f; }
+
+    /* Load Q once: 8×64 = 512 elems, 16 per lane. */
+    for (i32 e = tx; e < 512; e = e + 32)
+        sQ[e / 64][e % 64] = Q[(bq + e / 64) * d + e % 64];
+    barrier();
+
+    for (i32 n = 0; n < seq_len; n = n + 64) {
+
+        /* Load K_T[d][Bc]: sK[d_col][Bc_row] = K[Bc_row][d_col] = K^T. */
+        for (i32 e = tx; e < 4096; e = e + 32)
+            sK[e / 64][e % 64] = K_T[(e / 64) * seq_len + n + e % 64];
+        for (i32 e = tx; e < 4096; e = e + 32)
+            sV[e / 64][e % 64] = V[(n + e / 64) * d + e % 64];
+        barrier();
+
+        /* S = Q·K^T, f16×f16→f32. */
+        reg tile<f32, 8, 64> s = 0;
+        mma(s, sQ, sK);
+        fence();
+
+        /* Dump S to threadgroup scratch. */
+        store(&s_tg[0][0], 64, s);
+        fence();
+
+        /* Compute new row-max: m_new[r] = max(m[r], max_c(scale * S[r][c])).
+         * Lane tx covers columns tx, tx+32, ... of each row; simd_max reduces. */
+        f32 m_new[8];
+        for (i32 r = 0; r < 8; r = r + 1) {
+            f32 lmax = m[r];
+            for (i32 c = tx; c < 64; c = c + 32)
+                lmax = max(lmax, scale * s_tg[r][c]);
+            m_new[r] = simd_max(lmax);
+        }
+
+        /* Rescale output accumulator rows by exp(m_old - m_new):
+         * dump to tg, scale in-place lane-distributed, reload. */
+        store(&o_tg[0][0], 64, o);
+        fence();
+        for (i32 r = 0; r < 8; r = r + 1) {
+            f32 alpha = exp(m[r] - m_new[r]);
+            for (i32 c = tx; c < 64; c = c + 32)
+                o_tg[r][c] = o_tg[r][c] * alpha;
+        }
+        fence();
+        load(o, &o_tg[0][0], 64);
+
+        /* P = f16(exp(scale·S - m_new)), written lane-distributed to p_tg. */
+        for (i32 r = 0; r < 8; r = r + 1)
+            for (i32 c = tx; c < 64; c = c + 32)
+                p_tg[r][c] = half(exp(scale * s_tg[r][c] - m_new[r]));
+
+        /* l_new[r] = exp(m_old - m_new)*l + sum_c(P[r][c]). */
+        for (i32 r = 0; r < 8; r = r + 1) {
+            f32 lsum = 0.0f;
+            for (i32 c = tx; c < 64; c = c + 32)
+                lsum = lsum + float(p_tg[r][c]);
+            l[r] = exp(m[r] - m_new[r]) * l[r] + simd_sum(lsum);
+            m[r] = m_new[r];
+        }
+
+        /* Accumulate O += P·V directly from shared p_tg. */
+        fence();
+        mma(o, p_tg, sV);
+        barrier();
+    }
+
+    /* Final normalise: O /= l.  Dump to tg, divide lane-distributed, copy out. */
+    store(&o_tg[0][0], 64, o);
+    fence();
+    for (i32 e = tx; e < 512; e = e + 32) {
+        i32 r = e / 64;
+        i32 c = e % 64;
+        Out[(bq + r) * d + c] = half(o_tg[r][c] / l[r]);
+    }
+}

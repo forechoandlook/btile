@@ -1,0 +1,36 @@
+/* 64x64 output per threadgroup (one simdgroup) — exercises big reg tile.
+ * reg tile<f32,64,64> expands to 8x8 array of simdgroup_float8x8.
+ * Launch: grid = (N/64, M/64), threadgroup = (32, 1).
+ */
+
+__kernel void gemm_big(global f32 *A, global f32 *B, global f32 *C,
+                       i32 M, i32 N, i32 K) {
+    i32 bm = block_y() * 64;
+    i32 bn = block_x() * 64;
+    i32 tx = thread_x();
+
+    shared tile<f32, 64, 16> sA;
+    shared tile<f32, 16, 64> sB;
+    reg    tile<f32, 64, 64> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 16) {
+        /* sA: 64 rows x 16 cols = 1024 elems / 32 lanes = 32 per lane
+         * lane t fills rows t and t+32, all 16 cols */
+        for (i32 c = 0; c < 16; c = c + 1) {
+            sA[tx     ][c] = A[(bm + tx     ) * K + (k + c)];
+            sA[tx + 32][c] = A[(bm + tx + 32) * K + (k + c)];
+        }
+        /* sB: 16 rows x 64 cols = 1024 elems / 32 lanes = 32 per lane
+         * lane t fills cols 2*t and 2*t+1, all 16 rows */
+        for (i32 r = 0; r < 16; r = r + 1) {
+            sB[r][tx * 2    ] = B[(k + r) * N + (bn + tx * 2    )];
+            sB[r][tx * 2 + 1] = B[(k + r) * N + (bn + tx * 2 + 1)];
+        }
+
+        barrier();
+        mma(acc, sA, sB);
+        barrier();
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

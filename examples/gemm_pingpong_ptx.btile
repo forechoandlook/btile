@@ -1,0 +1,73 @@
+/* GEMM with ping-pong double buffering — PTX/CUDA backend only.
+ * f16 A×B → f32 C.  Tile: M_tile=16, N_tile=64, K_tile=64.
+ * async_copy prefetch overlaps with mma on the previous buffer.
+ *
+ * Shared memory (two buffer pairs, 20KB total):
+ *   sA0: tile<f16,16,64>  at 0     (2048 B)
+ *   sB0: tile<f16,64,64>  at 2048  (8192 B)
+ *   sA1: tile<f16,16,64>  at 10240 (2048 B)
+ *   sB1: tile<f16,64,64>  at 18432 (8192 B)
+ *
+ * Launch: grid=(N/64, M/16, 1), block=(32, 1, 1).
+ * Requires: K >= 64 and K % 64 == 0.
+ */
+__kernel void gemm_pingpong(
+    global f16 *A,
+    global f16 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 16;
+    i32 bn = block_x() * 64;
+    i32 tx = thread_x();
+
+    shared smem[26624];
+    shared tile<f16, 16, 64> sA0 at 0;
+    shared tile<f16, 64, 64> sB0 at 2048;
+    shared tile<f16, 16, 64> sA1 at 10240;
+    shared tile<f16, 64, 64> sB1 at 18432;
+
+    reg tile<f32, 16, 64> acc = 0;
+
+    /* Prefetch k=0 into buffer 0 */
+    for (i32 r = 0; r < 16; r = r + 1)
+        async_copy(&sA0[r][0], A + (bm + r) * K + 0, 128);
+    for (i32 r = 0; r < 64; r = r + 1)
+        async_copy(&sB0[r][0], B + r * N + bn, 128);
+
+    for (i32 k = 0; k < K; k = k + 64) {
+
+        /* Wait for current buffer's data */
+        async_wait();
+        barrier();
+
+        /* Prefetch next k into alternate buffer (skip on last iteration) */
+        if (k + 64 < K) {
+            i32 kn = k + 64;
+            if ((k / 64) % 2 == 0) {
+                /* buf 0 in use → prefetch into buf 1 */
+                for (i32 r = 0; r < 16; r = r + 1)
+                    async_copy(&sA1[r][0], A + (bm + r) * K + kn, 128);
+                for (i32 r = 0; r < 64; r = r + 1)
+                    async_copy(&sB1[r][0], B + (kn + r) * N + bn, 128);
+            } else {
+                /* buf 1 in use → prefetch into buf 0 */
+                for (i32 r = 0; r < 16; r = r + 1)
+                    async_copy(&sA0[r][0], A + (bm + r) * K + kn, 128);
+                for (i32 r = 0; r < 64; r = r + 1)
+                    async_copy(&sB0[r][0], B + (kn + r) * N + bn, 128);
+            }
+        }
+
+        /* MMA on current buffer */
+        if ((k / 64) % 2 == 0) {
+            mma(acc, sA0, sB0);
+        } else {
+            mma(acc, sA1, sB1);
+        }
+
+        barrier();
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

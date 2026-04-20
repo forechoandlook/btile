@@ -1,0 +1,107 @@
+/* Flash Attention v2 — PTX/CUDA backend.  f16 QKV, f32 acc.
+ * Br=16, Bc=64, d=64.  All mma dims are multiples of 16.
+ * K pre-transposed: K_T[d][seq_len].
+ *
+ * Uses pool() to replace manual row-reduce loops.
+ * scale applied in-place to s_tg once, shared by max and softmax passes.
+ *
+ * Shared memory:
+ *   pool: sQ(2KB) + sK(8KB) + sV(8KB) + s_tg(4KB) + o_tg(4KB) + p_tg(2KB) = 28KB
+ * Launch: grid=(seq_len/16, heads, batch), block=(32, 1, 1).
+ */
+__kernel void flash_attn_ptx(
+    global f16 *Q,
+    global f16 *K_T,
+    global f16 *V,
+    global f16 *Out,
+    i32 seq_len, i32 d,
+    f32 scale)
+{
+    i32 bq = block_x() * 16;
+    i32 tx = thread_x();
+
+    shared smem[28672];
+    shared tile<f16, 16, 64> sQ  at 0;
+    shared tile<f16, 64, 64> sK  at 2048;
+    shared tile<f16, 64, 64> sV  at 10240;
+    shared tile<f32, 16, 64> s_tg at 18432;
+    shared tile<f32, 16, 64> o_tg at 22528;
+    shared tile<f16, 16, 64> p_tg at 26624;
+
+    reg tile<f32, 16, 64> o = 0;
+
+    f32 m[16];
+    f32 l[16];
+    for (i32 i = 0; i < 16; i = i + 1) { m[i] = -1e38f; l[i] = 0.0f; }
+
+    /* Load Q once: 16×64 = 1024 elems, 32 per lane */
+    for (i32 e = tx; e < 1024; e = e + 32)
+        sQ[e / 64][e % 64] = Q[(bq + e / 64) * d + e % 64];
+    barrier();
+
+    for (i32 n = 0; n < seq_len; n = n + 64) {
+
+        for (i32 e = tx; e < 4096; e = e + 32)
+            sK[e / 64][e % 64] = K_T[(e / 64) * seq_len + n + e % 64];
+        for (i32 e = tx; e < 4096; e = e + 32)
+            sV[e / 64][e % 64] = V[(n + e / 64) * d + e % 64];
+        barrier();
+
+        /* S = Q·K^T */
+        reg tile<f32, 16, 64> s = 0;
+        mma(s, sQ, sK);
+        fence();
+
+        store(&s_tg[0][0], 64, s);
+        fence();
+
+        /* Apply scale in-place once — shared by row-max and softmax */
+        for (i32 r = 0; r < 16; r = r + 1)
+            for (i32 c = tx; c < 64; c = c + 32)
+                s_tg[r][c] = s_tg[r][c] * scale;
+
+        /* Row-max: pool replaces manual lane-stride loop + simd_max */
+        f32 s_max[16];
+        pool(max, cols, s_max, s_tg);
+        f32 m_new[16];
+        for (i32 r = 0; r < 16; r = r + 1)
+            m_new[r] = max(m[r], s_max[r]);
+
+        /* Rescale previous o by exp(m_old - m_new) */
+        store(&o_tg[0][0], 64, o);
+        fence();
+        for (i32 r = 0; r < 16; r = r + 1) {
+            f32 alpha = exp(m[r] - m_new[r]);
+            for (i32 c = tx; c < 64; c = c + 32)
+                o_tg[r][c] = o_tg[r][c] * alpha;
+        }
+        fence();
+        load(o, &o_tg[0][0], 64);
+
+        /* P = f16(exp(scaled_S - m_new))  [scale already applied to s_tg] */
+        for (i32 r = 0; r < 16; r = r + 1)
+            for (i32 c = tx; c < 64; c = c + 32)
+                p_tg[r][c] = half(exp(s_tg[r][c] - m_new[r]));
+
+        /* Row-sum of P: pool replaces manual lane-stride loop + simd_sum */
+        f32 p_sum[16];
+        pool(sum, cols, p_sum, p_tg);
+        for (i32 r = 0; r < 16; r = r + 1) {
+            l[r] = exp(m[r] - m_new[r]) * l[r] + p_sum[r];
+            m[r] = m_new[r];
+        }
+
+        fence();
+        mma(o, p_tg, sV);
+        barrier();
+    }
+
+    /* Final normalise */
+    store(&o_tg[0][0], 64, o);
+    fence();
+    for (i32 e = tx; e < 1024; e = e + 32) {
+        i32 r = e / 64;
+        i32 c = e % 64;
+        Out[(bq + r) * d + c] = half(o_tg[r][c] / l[r]);
+    }
+}

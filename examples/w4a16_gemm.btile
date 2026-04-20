@@ -1,0 +1,67 @@
+/* W4A16 weight-only quantised GEMM.
+ *
+ * Weights stored INT4 packed two-per-byte (lo nibble = even col, hi = odd).
+ * Activations f16, accumulator f32 (mma rule DT_F32/DT_F16/DT_F16).
+ * Dequant formula: W = scale * nibble - zero.
+ *
+ * Tile: BM=8, BN=8, BK=16.
+ *   sW_packed[16][4] u8  (each u8 = two INT4 weights, col-adjacent)
+ *   sW[16][8]  f16        dequantised inline in the K-loop
+ *   sA[8][16]  f16        activation block
+ *   acc[8][8]  f32 reg    accumulator
+ *
+ * Launch: grid = (N/8, M/8, 1),  threadgroup = (32, 1, 1).
+ */
+
+__kernel void w4a16_gemm(
+    global f16 *A,         /* [M][K]    activations          */
+    global u8  *W_packed,  /* [K][N/2]  INT4-packed weights  */
+    global f16 *W_scales,  /* [N]       per-col scale        */
+    global f16 *W_zeros,   /* [N]       per-col zero offset  */
+    global f32 *C,         /* [M][N]    output               */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 8;
+    i32 bn = block_x() * 8;
+    i32 tx = thread_x();   /* 0..31 */
+
+    shared tile<f16, 8,  16> sA;
+    shared tile<u8,  16, 4>  sW_packed;
+    shared tile<f16, 16, 8>  sW;
+    reg    tile<f32, 8,  8>  acc = 0;
+
+    f16 wscale = W_scales[bn / 8];
+    f16 wzero  = W_zeros [bn / 8];
+
+    for (i32 k = 0; k < K; k = k + 16) {
+        /* sA[8][16]: 128 elems, lane tx covers stride-32 flat indices. */
+        for (i32 e = tx; e < 128; e = e + 32)
+            sA[e / 16][e % 16] = A[(bm + e / 16) * K + k + e % 16];
+
+        /* sW_packed[16][4]: 64 elems. */
+        for (i32 e = tx; e < 64; e = e + 32)
+            sW_packed[e / 4][e % 4] =
+                W_packed[(k + e / 4) * (N / 2) + bn / 2 + e % 4];
+
+        barrier();
+
+        /* Unpack INT4 → f16 into sW[16][8], distributed across 32 lanes.
+         * 64 packed bytes → 128 f16 values; each lane handles 4 bytes.
+         * NOTE: this is unsigned-nibble + zero-point dequantisation (GPTQ/AWQ
+         * style), which is NOT what `dequant4()` does — that primitive
+         * implements symmetric signed-int4. Written inline on purpose. */
+        for (i32 e = tx; e < 64; e = e + 32) {
+            i32 row = e / 4;
+            i32 col = e % 4;
+            u8 pk = sW_packed[row][col];
+            sW[row][col * 2    ] = wscale * half(pk & 15) - wzero;
+            sW[row][col * 2 + 1] = wscale * half((pk >> 4) & 15) - wzero;
+        }
+
+        barrier();
+        mma(acc, sA, sW);
+        barrier();
+    }
+
+    store(C + bm * N + bn, N, acc);
+}
