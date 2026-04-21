@@ -1,0 +1,42 @@
+/* benchmark/gemm_hip.btile — f16→f32 GEMM benchmark for AMD CDNA2.
+ * Same structure as examples/gemm_hip.btile; compare vs rocBLAS.
+ *
+ * Build:
+ *   ./btile -b hip benchmark/gemm_hip.btile -o benchmark/gemm_hip_kernel.hip
+ *   hipcc -O3 --offload-arch=gfx90a benchmark/gemm_hip_driver.cpp \
+ *         benchmark/gemm_hip_kernel.hip -lrocblas -o benchmark/gemm_hip
+ *
+ * Benchmark vs rocBLAS rocblas_gemm_ex (f16 input, f32 output).
+ */
+__kernel void gemm(
+    global f16 *A,
+    global f16 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K, i32 lda, i32 ldb, i32 ldc)
+{
+    i32 bm = block_y() * 64;
+    i32 bn = block_x() * 64;
+    i32 tx = thread_x();
+
+    shared smem[16384];
+    shared tile<f16, 64, 32> sA at 0;
+    shared tile<f16, 32, 64> sB at 8192;
+
+    reg tile<f32, 64, 64> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 32) {
+        for (i32 e = tx; e < 2048; e = e + 256) {
+            i32 r = e / 32, c = e % 32;
+            sA[r][c] = A[(bm + r) * lda + (k + c)];
+        }
+        for (i32 e = tx; e < 2048; e = e + 256) {
+            i32 r = e / 64, c = e % 64;
+            sB[r][c] = B[(k + r) * ldb + (bn + c)];
+        }
+        barrier();
+        mma(acc, sA, sB);
+        barrier();
+    }
+
+    store(C + bm * ldc + bn, ldc, acc);
+}

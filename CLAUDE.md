@@ -139,6 +139,9 @@ typedef struct {
 | `examples/gemm_pingpong_ptx.btile` | PTX | ping-pong 双缓冲 GEMM，async_copy 重叠 |
 | `examples/gemm_x86.btile` | x86 | AVX2 f32 GEMM，tid/nthr 线程模型 |
 | `examples/gemm_arm.btile` | ARM | NEON f32 GEMM，tid/nthr 线程模型 |
+| `examples/pack_arm.btile` | ARM | BLIS-style A packing kernel（MR=8 行交错） |
+| `examples/gemm_arm_packed.btile` | ARM | 从打包 A 读取的 GEMM（消除 stride 访问） |
+| `examples/conv_arm.btile` | ARM | 直接 3×3 conv，conv_mma 原语，8×8 空间 tile |
 | `examples/gemm_hip.btile` | HIP | AMD CDNA f16 GEMM，mfma_32x32x8 |
 ---
 ## 加新后端

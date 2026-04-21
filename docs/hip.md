@@ -42,6 +42,7 @@ pool 成员用 pointer-view into char pool（同 PTX / MSL）。
 |------|------|------|-----------|
 | f32  | f16  | f16  | `__builtin_amdgcn_mfma_f32_32x32x8f16` |
 | f32  | bf16 | bf16 | `__builtin_amdgcn_mfma_f32_32x32x8bf16_1k` |
+| i32  | i8   | i8   | `__builtin_amdgcn_mfma_i32_32x32x8i8`（CDNA2+） |
 
 A、B **在 mma() 内部直接从 LDS inline 加载**（无 ldmatrix 等价物）。
 
@@ -72,23 +73,26 @@ _bf[j]  =  B[ki*8 + _lg*4 + j][ni*32 + _ll]   j = 0..3
 
 ## Statement 原语
 
-| 原语 | 签名 | 生成 |
-|------|------|------|
-| `mma` | `(acc, A, B)` | inline LDS 加载 A/B + mfma intrinsic 嵌套循环 |
-| `barrier` | `()` | `__syncthreads()` |
-| `fence` | `()` | `__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront")` |
-| `store` | `(ptr, stride, tile)` | 按 lane 公式 scatter 到目标指针（reg tile） |
-| `load` | `(tile, ptr, stride)` | 按 lane 公式 gather 自源指针（reg tile） |
-| `pool` | `(op, axis, result[], tile)` | lane-stride 循环 + `__shfl_xor` 64-lane 规约 |
-| `gather` | `(tile, ptr, indices, stride)` | `tile[r][c] = ptr[indices[r]*stride+c]`，lane-strided |
-| `scatter` | `(ptr, indices, stride, tile)` | 逆写回，lane-strided |
-| `transpose` | `(dst, src)` | `dst[c][r] = src[r][c]`，lane-strided |
-| `dequant` | `(dst, src, scale)` | element-wise int→f32，lane-strided |
-| `dequant4` | `(dst, src, scale)` | signed int4 nibble 解包，lane-strided |
-| `conv_mma` | `(acc, in, wt, sh, sw)` | weight-stationary 外积，lane-strided |
+| 原语 | 签名 | 生成 | 状态 |
+|------|------|------|------|
+| `mma` | `(acc, A, B)` | inline LDS 加载 A/B + mfma intrinsic 嵌套循环 | ✓ |
+| `barrier` | `()` | `__syncthreads()` | ✓ |
+| `fence` | `()` | `__builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront")` | ✓ |
+| `store` | `(ptr, stride, tile)` | 按 lane 公式 scatter 到目标指针（reg tile） | ✓ |
+| `load` | `(tile, ptr, stride)` | 按 lane 公式 gather 自源指针（reg tile） | ✓ |
+| `async_copy` | `(dst, src, N)` | wavefront-stride 同步 load loop（无真 async；编译器指令调度优化） | ✓ |
+| `async_commit` | `()` | 空（HIP 无 commit 模型） | ✓ |
+| `async_wait` | `()` / `(N)` | `__syncthreads()` | ✓ |
+| `reduce_block` | `(op, scratch, val, out)` | `__shfl_xor` wavefront reduce → shared scratch → cross-wavefront | ✓ |
+| `pool` | `(op, axis, result[], tile)` | lane-stride 循环 + `__shfl_xor` 64-lane 规约 | ✓ |
+| `gather` | `(tile, ptr, indices, stride)` | `tile[r][c] = ptr[indices[r]*stride+c]`，lane-strided | ✓ |
+| `scatter` | `(ptr, indices, stride, tile)` | 逆写回，lane-strided | ✓ |
+| `transpose` | `(dst, src)` | `dst[c][r] = src[r][c]`，lane-strided | ✓ |
+| `dequant` | `(dst, src, scale)` | element-wise int→f32，lane-strided | ✓ |
+| `dequant4` | `(dst, src, scale)` | signed int4 nibble 解包，lane-strided | ✓ |
+| `conv_mma` | `(acc, in, wt, sh, sw)` | weight-stationary 外积，lane-strided | ✓ |
 
-**注**：不支持 `async_copy`/`async_commit`/`async_wait`（HIP 无 cp.async 等价）；  
-不支持 `reduce_block`（无跨 block 原语需求，用 `pool` 代替）。
+**async_copy 注意**：HIP/CDNA 无 `cp.async` 等价指令。`async_copy` 发射同步 wavefront-stride load，依赖编译器指令调度实现计算/访存重叠。真正的 async 需要 GFX-specific DS_WRITE intrinsic。
 
 ### pool 细节
 

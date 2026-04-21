@@ -45,6 +45,9 @@ static const MmaRule hip_mma_rules[] = {
       "__builtin_amdgcn_mfma_f32_32x32x8f16"      },
     { DT_F32, DT_BF16, DT_BF16, 32, 8, 32,
       "__builtin_amdgcn_mfma_f32_32x32x8bf16_1k"  },
+    /* int8 SDOT → int32 accumulator (CDNA2+, K granularity = 8 int8) */
+    { DT_I32, DT_I8,   DT_I8,   32, 8, 32,
+      "__builtin_amdgcn_mfma_i32_32x32x8i8"       },
     { 0, 0, 0, 0, 0, 0, NULL }
 };
 
@@ -373,19 +376,102 @@ static void hip_emit_pool(void) {
     indent_lvl--; out_indent(); emit("}\n");
 }
 
+/* async_copy(dst, src, N) — wavefront-strided copy from global to LDS.
+ * HIP lacks cp.async; this issues a regular load+store loop that the
+ * CDNA backend can pipeline via instruction scheduling. */
+static void hip_emit_async_copy(void) {
+    advance(); expect('(', "(");
+    char dst[512]; parse_expr_into(dst, sizeof(dst));
+    expect(',', ",");
+    char src[512]; parse_expr_into(src, sizeof(src));
+    expect(',', ",");
+    char n[64]; parse_expr_into(n, sizeof(n));
+    expect(')', ")"); expect(';', ";");
+
+    out_indent(); emit("{\n"); indent_lvl++;
+    out_indent(); emit("int _l = (int)(threadIdx.x %% %d);\n", HIP_WAVE);
+    out_indent(); emit("for (int __i = _l; __i < (int)(%s); __i += %d)\n",
+                       n, HIP_WAVE);
+    out_indent(); emit("    (%s)[__i] = (%s)[__i];\n", dst, src);
+    indent_lvl--; out_indent(); emit("}\n");
+}
+
+/* async_commit() — no-op on HIP (no cp.async batching). */
+static void hip_emit_async_commit(void) {
+    advance(); expect('(', "("); expect(')', ")"); expect(';', ";");
+}
+
+/* async_wait() / async_wait(N) — emit __syncthreads() to ensure prior
+ * wavefront-strided copies are visible to all threads. */
+static void hip_emit_async_wait(void) {
+    advance(); expect('(', "(");
+    if (cur.kind != ')') { char n[64]; parse_expr_into(n, sizeof(n)); (void)n; }
+    expect(')', ")"); expect(';', ";");
+    out_indent(); emit("__syncthreads();\n");
+}
+
+/* reduce_block(sum|max|min, scratch_tile, val, out)
+ * scratch_tile: shared tile<f32, N, 1>, N = number of wavefronts (≤ nwaves).
+ * Two-phase: wavefront-reduce via __shfl_xor, then cross-wavefront in smem. */
+static void hip_emit_reduce_block(void) {
+    advance(); expect('(', "(");
+    char op[16]; snprintf(op, 16, "%s", cur.str); advance();
+    expect(',', ",");
+    char sname[64]; snprintf(sname, 64, "%s", cur.str); advance();
+    Sym *ss = sym_lookup(sname);
+    if (!ss || ss->kind != SYM_TILE || ss->memspace != MS_SHARED)
+        die("reduce_block: '%s' is not a shared tile", sname);
+    int nw = ss->shape[0];
+    if (nw > 64) die("reduce_block: scratch rows must be ≤ 64 (got %d)", nw);
+    expect(',', ",");
+    char val[256]; parse_expr_into(val, sizeof(val));
+    expect(',', ",");
+    char out[64]; snprintf(out, 64, "%s", cur.str); advance();
+    expect(')', ")"); expect(';', ";");
+
+    const char *shfl_op, *id;
+    if      (!strcmp(op, "sum")) { shfl_op = "__v+__shfl_xor(__v,__m)"; id = "0.0f"; }
+    else if (!strcmp(op, "max")) { shfl_op = "fmaxf(__v,__shfl_xor(__v,__m))"; id = "(-3.402823466e+38f)"; }
+    else if (!strcmp(op, "min")) { shfl_op = "fminf(__v,__shfl_xor(__v,__m))"; id = "(3.402823466e+38f)"; }
+    else die("reduce_block: unknown op '%s' (sum/max/min)", op);
+
+    out_indent(); emit("{\n"); indent_lvl++;
+    out_indent(); emit("int _l = (int)(threadIdx.x %% %d);\n", HIP_WAVE);
+    out_indent(); emit("float __v = (float)(%s);\n", val);
+    /* Phase 1: within-wavefront reduce (64 lanes → 1) */
+    out_indent(); emit("for(int __m=32;__m>0;__m>>=1) __v = %s;\n", shfl_op);
+    /* Phase 2: lane-0 of each wavefront writes to scratch */
+    out_indent(); emit("if (_l == 0) %s[threadIdx.x / %d][0] = __v;\n", sname, HIP_WAVE);
+    out_indent(); emit("__syncthreads();\n");
+    /* Phase 3: first wavefront reduces across wavefront results */
+    out_indent(); emit("if (threadIdx.x < %d) {\n", nw); indent_lvl++;
+    out_indent(); emit("__v = (float)%s[threadIdx.x][0];\n", sname);
+    int half = 1; while (half < nw) half <<= 1; half >>= 1;
+    out_indent(); emit("for(int __m=%d;__m>0;__m>>=1) __v = %s;\n", half, shfl_op);
+    out_indent(); emit("if (threadIdx.x == 0) %s[0][0] = __v;\n", sname);
+    indent_lvl--; out_indent(); emit("}\n");
+    out_indent(); emit("__syncthreads();\n");
+    out_indent(); emit("%s = %s[0][0];\n", out, sname);
+    indent_lvl--; out_indent(); emit("}\n");
+}
+
 static const StmtPrim hip_stmt_prims[] = {
-    { "mma",       hip_emit_mma       },
-    { "barrier",   hip_emit_barrier   },
-    { "fence",     hip_emit_fence     },
-    { "store",     hip_emit_store     },
-    { "load",      hip_emit_load      },
-    { "pool",      hip_emit_pool      },
-    { "gather",    emit_gather        },  /* shared (btile_emit.c) */
-    { "scatter",   emit_scatter       },
-    { "transpose", emit_transpose     },
-    { "dequant",   emit_dequant       },
-    { "dequant4",  emit_dequant4      },
-    { "conv_mma",  emit_conv_mma      },
+    { "mma",          hip_emit_mma          },
+    { "barrier",      hip_emit_barrier      },
+    { "fence",        hip_emit_fence        },
+    { "store",        hip_emit_store        },
+    { "load",         hip_emit_load         },
+    { "async_copy",   hip_emit_async_copy   },
+    { "async_commit", hip_emit_async_commit },
+    { "async_wait",   hip_emit_async_wait   },
+    { "reduce_block", hip_emit_reduce_block },
+    { "pool",         hip_emit_pool         },
+    { "gather",       emit_gather           },  /* shared (btile_emit.c) */
+    { "scatter",      emit_scatter          },
+    { "transpose",    emit_transpose        },
+    { "dequant",      emit_dequant          },
+    { "dequant4",     emit_dequant4         },
+    { "conv_mma",     emit_conv_mma         },
     { NULL, NULL }
 };
 

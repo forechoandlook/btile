@@ -1,0 +1,23 @@
+/* pack_arm.btile — BLIS-style A packing kernel for ARM NEON.
+ *
+ * 将 A[M][K] 打包为 Ap[M/MR][K][MR]（K-major，MR=8 行交错）。
+ * 内层循环访问变为连续内存，mma 的 A broadcast 开销降低。
+ *
+ * Launch: pack_a(A, Ap, M, K, N/64, M/8, 1, tid, nthr)
+ *   block_y → 行块索引（每块 MR=8 行）
+ *   block_x → 未使用（设 gx=1）
+ */
+__kernel void pack_a(
+    global f32 *A,
+    global f32 *Ap,
+    i32 M, i32 K)
+{
+    i32 bm = block_y() * 8;   /* 当前行块起点，MR=8 */
+
+    /* 按 k 扫，把 A[bm..bm+8][k] 写入 Ap[bm*K + k*8 + mr] */
+    for (i32 k = 0; k < K; k = k + 1) {
+        for (i32 mr = 0; mr < 8; mr = mr + 1) {
+            Ap[bm * K + k * 8 + mr] = A[(bm + mr) * K + k];
+        }
+    }
+}

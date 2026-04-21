@@ -50,49 +50,64 @@ void kernel(float *A, ..., int gx, int gy, int gz, int tid, int nthr) {
 
 ## reg tile 布局
 
-`reg tile<f32, M, N>` → `float32x4_t name[M][N/4]`
+| dtype | C 类型 | 列对齐 | 示例声明 |
+|-------|--------|--------|---------|
+| f32   | `float32x4_t name[M][N/4]` | N % 4 == 0 | `reg tile<f32, 8, 32> acc` |
+| f16   | `float16x8_t name[M][N/8]` | N % 8 == 0 | `reg tile<f16, 4, 32> acc`（ARMv8.2-FP16） |
+| i32   | `int32x4_t   name[M][N/4]` | N % 4 == 0 | `reg tile<i32, 4, 16> acc`（int8 SDOT 累加） |
 
-- N 须为 4 的倍数（NEON 128-bit / 4-byte = 4 lanes）
-- 当前仅支持 f32
+**Spill warning**：`R × (N / simd_w) > 28` 时编译期打印 stderr 警告（NEON 有 32 个 V 寄存器，留 4 个给临时值）。
 
 ---
 
 ## MmaRule（`mma(acc, A, B)` 支持的 dtype 组合）
 
-| acc | A | B | 展开方式 |
-|-----|---|---|---------|
-| f32 | f32 | f32 | `vdupq_n_f32` broadcast + `vfmaq_f32` 循环 |
+| acc  | A    | B    | 要求 | 指令 | 平台 |
+|------|------|------|------|------|------|
+| f32  | f32  | f32  | N % 4 == 0 | `vdupq_n_f32` + `vfmaq_f32` | baseline |
+| f16  | f16  | f16  | N % 8 == 0 | `vdupq_n_f16` + `vfmaq_f16` | ARMv8.2-FP16，M1+ |
+| f32  | f16  | f16  | N % 8 == 0，K 任意 | `vfmlalq_low/high_f16`，8-lane B 提升 | ARMv8.2-FHM，M1+ |
+| i32  | i8   | i8   | M%2==0，K%8==0，N%4==0 | `vmmlaq_s32` 2×8×2 块，B 8×2 转置 | ARMv8-I8MM，M1+ |
+| f32  | bf16 | bf16 | M%2==0，K%4==0，N%4==0 | `vbfmmlaq_f32` 2×4×2 块，B 4×2 转置 | ARMv8.6-BF16，M2+ |
 
-展开模式（outer-product，B 在 ki 外层 hoist；vfmaq_f32 参数序：acc, a, b → acc + a×b）：
+**SMMLA/BFMMLA 布局说明**：这两者输出 2×2 int32/f32 块存入单个向量（`[r00,r01,r10,r11]`）。
+emitter 将每个 acc 向量（覆盖 4 列）拆成两次调用（列 0,1 和列 2,3），用 `vcombine(vget_low(r0),vget_low(r1))` 重组回行主序。
+`#pragma clang attribute` 在 preamble 中自动启用 `fp16fml,i8mm,bf16`，不需要手动加 `__attribute__((target(...)))`。
+
+展开模式（f32/f16 outer-product，B 在 ki 外层 hoist）：
 
 ```c
 for (ki) {
-    float32x4_t __b[nV];
-    for (ni) __b[ni] = vld1q_f32(&B[ki][ni*4]);   // once per ki
+    T __b[nV];
+    for (ni) __b[ni] = vld1q_*(B[ki] + ni*simd_w);   // once per ki
     for (mi) {
-        float32x4_t _a = vdupq_n_f32(A[mi][ki]);
-        for (ni)
-            acc[mi][ni] = vfmaq_f32(acc[mi][ni], _a, __b[ni]);
+        T _a = vdupq_n_*(A[mi][ki]);
+        for (ni) acc[mi][ni] = vfmaq_*( acc[mi][ni], _a, __b[ni] );
     }
 }
 ```
-
-B 向量被 M 行 mi 复用，load 次数从 `M × K × nV` 降到 `K × nV`。小 nV 时 Clang 会把 `__b[]` 分配到 NEON 寄存器。
 
 ---
 
 ## Statement 原语
 
-| 原语 | 签名 | 生成 |
-|------|------|------|
-| `mma` | `(acc, A, B)` | `vdupq_n_f32` broadcast + `vfmaq_f32` 循环 |
-| `barrier` | `()` | 空（单线程 per block） |
-| `fence` | `()` | `__dmb(sy)` |
-| `store` | `(ptr, stride, tile)` | `vst1q_f32` 循环 |
-| `load` | `(tile, ptr, stride)` | `vld1q_f32` 循环 |
-| `pool` | `(op, axis, result[], tile)` | NEON 向量累加 + `vaddvq_f32`/`vmaxvq_f32`/`vminvq_f32` |
-| `gather` | `(tile, ptr, indices, stride)` | 标量索引循环 |
-| `scatter` | `(ptr, indices, stride, tile)` | 标量索引循环 |
+| 原语 | 签名 | 生成 | 状态 |
+|------|------|------|------|
+| `mma` | `(acc, A, B)` | dtype dispatch：f32/f16 outer-product；i32 SDOT | ✓ |
+| `barrier` | `()` | 空（单线程 per block） | ✓ |
+| `fence` | `()` | `__dmb(sy)` | ✓ |
+| `store` | `(ptr, stride, tile)` | `vst1q_*` 循环（dtype-aware） | ✓ |
+| `load` | `(tile, ptr, stride)` | `vld1q_*` 循环（dtype-aware） | ✓ |
+| `prefetch` | `(ptr)` | `__builtin_prefetch(ptr, 0, 3)` | ✓ |
+| `pool` | `(op, axis, result[], tile)` | NEON 向量累加 + `vaddvq_f32`/`vmaxvq_f32`/`vminvq_f32` | ✓ f32 only |
+| `gather` | `(tile, ptr, indices, stride)` | 标量索引循环 | ✓ |
+| `scatter` | `(ptr, indices, stride, tile)` | 标量索引循环 | ✓ |
+| `transpose` | `(dst, src)` | f32 4×4 NEON 块（`vtrnq_f32` + `vcombine`）；非 f32 或非 4 倍数走标量 fallback | ✓ |
+| `dequant` | `(dst_f32, src_i8, scale)` | 标量循环 | ✓ |
+| `dequant4` | `(dst_f32, src_u8, scale)` | 标量循环 | ✓ |
+| `conv_mma` | `(acc, patch, wt, sh, sw)` | 标量循环 | ✓ |
+| `async_copy` | — | 不支持（CPU backend 无需异步） | ✗ |
+| `reduce_block` | — | 不支持 | ✗ |
 
 ### pool 水平规约（cols 轴，ARMv8.1+ 原语）
 

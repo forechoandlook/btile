@@ -1,0 +1,36 @@
+/* benchmark/gemm_x86.btile — f32 GEMM benchmark for x86 AVX2.
+ * Tile: M=6, N=16, K=32  (6×2=12 YMM accs; 2 for B broadcast = 14 total, no spill).
+ *
+ * Build:
+ *   ./btile -b x86 benchmark/gemm_x86.btile -o benchmark/gemm_x86_kernel.c
+ *   cc -O3 -march=native benchmark/gemm_x86_driver.c benchmark/gemm_x86_kernel.c \
+ *      -o benchmark/gemm_x86 [-lopenblas | -lmkl_rt]
+ *
+ * Benchmark vs OpenBLAS / MKL cblas_sgemm.
+ */
+__kernel void gemm(
+    global f32 *A,    /* [M][K] row-major */
+    global f32 *B,    /* [K][N] row-major */
+    global f32 *C,    /* [M][N] row-major */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 6;
+    i32 bn = block_x() * 16;
+
+    shared tile<f32,  6, 32> sA;
+    shared tile<f32, 32, 16> sB;
+    reg    tile<f32,  6, 16> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 32) {
+        for (i32 r = 0; r < 6; r = r + 1)
+            for (i32 c = 0; c < 32; c = c + 1)
+                sA[r][c] = A[(bm + r) * K + k + c];
+        for (i32 r = 0; r < 32; r = r + 1)
+            for (i32 c = 0; c < 16; c = c + 1)
+                sB[r][c] = B[(k + r) * N + bn + c];
+
+        mma(acc, sA, sB);
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

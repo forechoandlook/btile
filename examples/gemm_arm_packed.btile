@@ -1,0 +1,39 @@
+/* gemm_arm_packed.btile — ARM NEON GEMM with BLIS-style packed A.
+ *
+ * 前提：先用 pack_a 将 A[M][K] → Ap[M/8][K][8]（MR=8 行交错）。
+ * 本 kernel 从 Ap 读取 A tile，消除 sA 加载的 stride 访问。
+ *
+ * Tile: MR=8, NR=64, KC=16.
+ * reg tile<f32,8,64> → float32x4_t acc[8][16]  (16 NEON 向量每行)
+ *
+ * Launch: gemm(Ap, B, C, M, N, K, N/64, M/8, 1, tid, nthr)
+ */
+__kernel void gemm(
+    global f32 *Ap,   /* packed A: shape [M/8][K][8] row-major */
+    global f32 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 8;
+    i32 bn = block_x() * 64;
+
+    shared tile<f32,  8, 16> sA;
+    shared tile<f32, 16, 64> sB;
+    reg    tile<f32,  8, 64> acc = 0;
+
+    /* Ap[bm/MR * K * MR + k * MR + mr] — MR=8 行在 K 方向交错 */
+    for (i32 k = 0; k < K; k = k + 16) {
+        /* 从打包 A 加载：连续 MR×KC 块，行主序 [kc][mr] */
+        for (i32 kc = 0; kc < 16; kc = kc + 1)
+            for (i32 mr = 0; mr < 8; mr = mr + 1)
+                sA[mr][kc] = Ap[bm * K + (k + kc) * 8 + mr];
+
+        for (i32 r = 0; r < 16; r = r + 1)
+            for (i32 c = 0; c < 64; c = c + 1)
+                sB[r][c] = B[(k + r) * N + bn + c];
+
+        mma(acc, sA, sB);
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

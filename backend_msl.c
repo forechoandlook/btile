@@ -175,19 +175,28 @@ static void msl_emit_mma(void) {
     int nR = R / 8, nC = C / 8, nK = Kd / 8;
     int sa_cols = sa->shape[1], sb_cols = sb->shape[1];
 
+    /* Loop order: ki × mi outer (A fragment hoisted above ni inner loop).
+     * Each A fragment is loaded once and reused for all nC B fragments,
+     * reducing A loads from nR*nC*nK to nR*nK.
+     * B is loaded with transpose_matrix=true so row-major shared memory
+     * (K×N layout) is correctly interpreted as the column operand. */
     out_indent(); emit("{\n"); indent_lvl++;
     out_indent(); emit("%s _mma_a;\n", ma->mat_type);
     out_indent(); emit("%s _mma_b;\n", mb->mat_type);
-    out_indent(); emit("for (int __mi = 0; __mi < %d; __mi++)"
-                      " for (int __ni = 0; __ni < %d; __ni++)"
-                      " for (int __ki = 0; __ki < %d; __ki++) {\n", nR, nC, nK);
+    out_indent(); emit("for (int __ki = 0; __ki < %d; __ki++)"
+                      " for (int __mi = 0; __mi < %d; __mi++) {\n", nK, nR);
     indent_lvl++;
     out_indent(); emit("simdgroup_load(_mma_a, &%s[__mi*8][__ki*8], %d);\n", a_n, sa_cols);
-    out_indent(); emit("simdgroup_load(_mma_b, &%s[__ki*8][__ni*8], %d);\n", b_n, sb_cols);
+    out_indent(); emit("for (int __ni = 0; __ni < %d; __ni++) {\n", nC);
+    indent_lvl++;
+    out_indent(); emit("simdgroup_load(_mma_b, &%s[__ki*8][__ni*8], %d, ulong2(0), true);\n",
+                      b_n, sb_cols);
     out_indent(); emit("%s(%s[__mi][__ni], _mma_a, _mma_b, %s[__mi][__ni]);\n",
                       rule->mma_fn, acc_n, acc_n);
     indent_lvl--;
-    out_indent(); emit("}\n");
+    out_indent(); emit("}\n"); /* ni */
+    indent_lvl--;
+    out_indent(); emit("}\n"); /* ki × mi */
     indent_lvl--;
     out_indent(); emit("}\n");
 }
@@ -340,12 +349,50 @@ static void msl_emit_pool(void) {
     indent_lvl--; out_indent(); emit("}\n");
 }
 
+/* async_copy(dst, src, N) — Metal 3+ (M2/A16+) threadgroup async load.
+ * dst: threadgroup T*, src: const device T*, N: element count.
+ * Requires #include <metal_simdgroup> (already in preamble).
+ * Must be paired with async_wait() at the same scope level. */
+static void msl_emit_async_copy(void) {
+    advance(); expect('(', "(");
+    char dst[512]; parse_expr_into(dst, sizeof(dst));
+    expect(',', ",");
+    char src[512]; parse_expr_into(src, sizeof(src));
+    expect(',', ",");
+    char n[64]; parse_expr_into(n, sizeof(n));
+    expect(')', ")"); expect(';', ";");
+    out_indent();
+    emit("simdgroup_event __msl_ev = simdgroup_async_copy(%s, %s,"
+         " ulong2(%s, 1), ulong2(%s, 1), long2(0, 0));\n",
+         dst, src, n, n);
+}
+
+/* async_commit() — no-op on Metal (no commit batching; event tracks copy). */
+static void msl_emit_async_commit(void) {
+    advance(); expect('(', "("); expect(')', ")"); expect(';', ";");
+}
+
+/* async_wait()    → simdgroup_async_copy_wait(&__msl_ev, 1)
+ * async_wait(N)   → same (N unused; Metal tracks single event per scope). */
+static void msl_emit_async_wait(void) {
+    advance(); expect('(', "(");
+    if (cur.kind != ')') {
+        char n[64]; parse_expr_into(n, sizeof(n));
+        (void)n;
+    }
+    expect(')', ")"); expect(';', ";");
+    out_indent(); emit("simdgroup_async_copy_wait(&__msl_ev, 1);\n");
+}
+
 static const StmtPrim msl_stmt_prims[] = {
     { "mma",          msl_emit_mma          },
     { "barrier",      msl_emit_barrier      },
     { "fence",        msl_emit_fence        },
     { "store",        msl_emit_store        },
     { "load",         msl_emit_load         },
+    { "async_copy",   msl_emit_async_copy   },  /* Metal 3+ */
+    { "async_commit", msl_emit_async_commit },
+    { "async_wait",   msl_emit_async_wait   },
     { "reduce_block", msl_emit_reduce_block },
     { "pool",         msl_emit_pool         },
     { "gather",       emit_gather           },  /* shared (btile.c) */
@@ -359,7 +406,7 @@ static const StmtPrim msl_stmt_prims[] = {
 
 const Backend backend_msl = {
     .id                 = "msl",
-    .shared_bytes_limit = 32 * 1024,   /* Apple simdgroup typical budget */
+    .shared_bytes_limit = 64 * 1024,   /* M3 max; M1/M2 limited to 32KB at runtime */
     .simd_mats          = msl_simd_mats,
     .mma_rules          = msl_mma_rules,
     .expr_prims         = msl_expr_prims,

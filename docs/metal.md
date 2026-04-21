@@ -10,7 +10,8 @@
 
 ## 共享内存预算
 
-32 KB per threadgroup（`shared_bytes_limit = 32768`）。
+默认 64 KB（`shared_bytes_limit = 65536`，M3 最大值）。  
+M1/M2 上限为 32 KB；超过 32 KB 时内核启动失败（runtime error），btile 编译阶段不检查。
 
 ---
 
@@ -44,17 +45,26 @@
 
 ## Statement 原语
 
-| 原语 | 签名 | 生成 |
-|------|------|------|
-| `mma` | `(acc, A, B)` | 嵌套 simdgroup_load + simdgroup_multiply_accumulate |
-| `barrier` | `()` | `threadgroup_barrier(mem_flags::mem_threadgroup)` |
-| `fence` | `()` | `simdgroup_barrier(mem_flags::mem_threadgroup)` |
-| `store` | `(ptr, stride, tile)` | `simdgroup_store` 循环（reg tile → memory） |
-| `load` | `(tile, ptr, stride)` | `simdgroup_load` 循环（memory → reg tile） |
-| `reduce_block` | `(op, scratch, val, out)` | warp reduce → threadgroup scratch → 首 simdgroup 汇总 → 广播 |
-| `pool` | `(op, axis, result[], tile)` | lane-stride 循环 + `simd_sum/max/min`，沿 rows 或 cols 轴 |
-| `gather` | `(tile, ptr, indices, stride)` | `tile[r][c] = ptr[indices[r]*stride+c]`，lane-strided |
-| `scatter` | `(ptr, indices, stride, tile)` | `ptr[indices[r]*stride+c] = tile[r][c]`，lane-strided |
+| 原语 | 签名 | 生成 | 状态 |
+|------|------|------|------|
+| `mma` | `(acc, A, B)` | `ki×mi` 外层 + `ni` 内层；A 片段 hoist；B 用 `transpose_matrix=true` | ✓ |
+| `barrier` | `()` | `threadgroup_barrier(mem_flags::mem_threadgroup)` | ✓ |
+| `fence` | `()` | `simdgroup_barrier(mem_flags::mem_threadgroup)` | ✓ |
+| `store` | `(ptr, stride, tile)` | `simdgroup_store` 循环（reg tile → memory） | ✓ |
+| `load` | `(tile, ptr, stride)` | `simdgroup_load` 循环（memory → reg tile） | ✓ |
+| `async_copy` | `(dst, src, N)` | `simdgroup_async_copy`（Metal 3+，M2/A16+） | ✓ |
+| `async_commit` | `()` | 空（Metal 事件模型无需 commit） | ✓ |
+| `async_wait` | `()` / `(N)` | `simdgroup_async_copy_wait(&__msl_ev, 1)` | ✓ |
+| `reduce_block` | `(op, scratch, val, out)` | simd_* reduce → threadgroup scratch → 首 simdgroup 汇总 → 广播 | ✓ |
+| `pool` | `(op, axis, result[], tile)` | lane-stride 循环 + `simd_sum/max/min`，沿 rows 或 cols 轴 | ✓ |
+| `gather` | `(tile, ptr, indices, stride)` | `tile[r][c] = ptr[indices[r]*stride+c]`，lane-strided | ✓ |
+| `scatter` | `(ptr, indices, stride, tile)` | `ptr[indices[r]*stride+c] = tile[r][c]`，lane-strided | ✓ |
+
+**即将支持（计划中）**：
+
+| 原语 | 计划 |
+|------|------|
+| 软件流水线 | 依赖 `async_copy`；用户在 `.btile` 里写 ping-pong 双缓冲循环 |
 
 `reduce_block` 的 `scratch` 必须是 `shared tile<f32, N, 1>`，N = simdgroup 数量（threadgroup 线程数 / 32）。
 

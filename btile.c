@@ -29,6 +29,7 @@ static int out_cap = 0;
 int   indent_lvl = 0;
 
 const Backend *BE;
+static const char *src_file = "<unknown>";
 
 static void out_grow(int need) {
     if (out_len + need <= out_cap) return;
@@ -640,13 +641,10 @@ static void parse_tile_decl(int memspace) {
             } else if (!strcmp(BE->id, "msl")) {
                 est = (M / 8) * (N / 8) * 8;
                 thresh = 128; unit = "MSL registers";
-            } else if (!strcmp(BE->id, "x86")) {
-                est = M * (N / 8); thresh = 16; unit = "YMM registers";
-            } else if (!strcmp(BE->id, "arm")) {
-                est = M * (N / 4); thresh = 32; unit = "NEON registers";
             } else if (!strcmp(BE->id, "hip")) {
                 est = (M / 32) * (N / 32) * 16; thresh = 128; unit = "VGPRs";
             }
+            /* arm/x86: dtype-aware warnings emitted by tile_reg_decl instead */
             if (thresh > 0 && est > thresh)
                 fprintf(stderr, "btile: warning: reg tile '%s' [%d×%d] "
                         "~%d %s (limit %d) — spill likely\n",
@@ -785,7 +783,11 @@ static void parse_block(void) {
     expect('{', "'{'");
     out_indent(); emit("{\n");
     indent_lvl++; scope_enter();
-    while (cur.kind != '}' && cur.kind != TK_EOF) parse_stmt();
+    while (cur.kind != '}' && cur.kind != TK_EOF) {
+        if (cur.kind != TK_EOF)
+            emit("#line %d \"%s\"\n", cur.line, src_file);
+        parse_stmt();
+    }
     if (cur.kind != '}') die("line %d: expected '}'", cur.line);
     advance();
     scope_leave(); indent_lvl--;
@@ -869,7 +871,11 @@ static void parse_kernel(void) {
     if (cur.kind != '{') die("line %d: expected '{' for kernel body", cur.line);
     advance();
     indent_lvl++;
-    while (cur.kind != '}' && cur.kind != TK_EOF) parse_stmt();
+    while (cur.kind != '}' && cur.kind != TK_EOF) {
+        if (cur.kind != TK_EOF)
+            emit("#line %d \"%s\"\n", cur.line, src_file);
+        parse_stmt();
+    }
     if (cur.kind != '}') die("line %d: expected '}' to close kernel body", cur.line);
     advance();
     indent_lvl--;
@@ -922,6 +928,7 @@ int main(int argc, char **argv) {
     BE = pick_backend(be_id);
     if (!BE) die("unknown backend: %s", be_id);
 
+    src_file = in_path;
     out_init();
     lex_init(slurp(in_path));
     advance();

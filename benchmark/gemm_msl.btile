@@ -1,0 +1,54 @@
+/* benchmark/gemm_msl.btile — f16 GEMM benchmark for Apple Metal.
+ * Block tile: 64×64, K-tile: 32.  8 simdgroups of 32 lanes = 256 threads.
+ *
+ * Build:
+ *   ./btile -b msl benchmark/gemm_msl.btile -o benchmark/gemm_msl_kernel.metal
+ *   xcrun -sdk macosx metal -O2 benchmark/gemm_msl_kernel.metal -o gemm.air
+ *   xcrun -sdk macosx metallib gemm.air -o gemm.metallib
+ *
+ * Benchmark vs MPS (MPSMatrixMultiplication) — see gemm_msl_driver.metal.
+ */
+__kernel void gemm(
+    global f16 *A,    /* [M][K] row-major */
+    global f16 *B,    /* [K][N] row-major */
+    global f32 *C,    /* [M][N] row-major f32 accumulator */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 64;
+    i32 bn = block_x() * 64;
+    i32 sg = simd_group();
+    i32 tx = thread_x();
+
+    shared smem[16384];
+    shared tile<f16, 64, 32> sA at 0;
+    shared tile<f16, 32, 64> sB at 8192;
+
+    reg tile<f32, 8, 8> acc = 0;
+
+    /* Each simdgroup owns a 8×8 output tile in the 64×64 block.
+     * 8 simdgroups: sg 0..7 cover rows 0..63, cols 0..63 in 8×8 chunks. */
+    i32 sg_row = (sg / 4) * 8;
+    i32 sg_col = (sg % 4) * 16;
+
+    for (i32 k = 0; k < K; k = k + 32) {
+        /* Cooperative load: all 256 threads fill sA and sB */
+        for (i32 e = tx; e < 2048; e = e + 256) {
+            i32 r = e / 32, c = e % 32;
+            sA[r][c] = A[(bm + r) * K + k + c];
+        }
+        for (i32 e = tx; e < 2048; e = e + 256) {
+            i32 r = e / 64, c = e % 64;
+            sB[r][c] = B[(k + r) * N + bn + c];
+        }
+        barrier();
+
+        /* Each simdgroup computes its 8×8 output tile using mma */
+        /* (btile mma emitter handles the 8×8 fragment loop internally) */
+        mma(acc, sA, sB);
+
+        barrier();
+    }
+
+    /* Store: each simdgroup writes its 8×8 tile */
+    store(C + (bm + sg_row) * N + (bn + sg_col), N, acc);
+}

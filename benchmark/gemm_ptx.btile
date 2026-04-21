@@ -1,0 +1,42 @@
+/* benchmark/gemm_ptx.btile — f16→f32 GEMM benchmark for CUDA (sm_89+).
+ * Block tile: 128×128, K-tile: 32.  4 warps.
+ *
+ * Build:
+ *   ./btile -b ptx benchmark/gemm_ptx.btile -o benchmark/gemm_ptx.cu
+ *   nvcc -arch=sm_89 -O3 --use_fast_math benchmark/gemm_ptx_driver.cu \
+ *        benchmark/gemm_ptx.cu -lcublas -o benchmark/gemm_ptx
+ *
+ * Benchmark vs cuBLAS cublasGemmEx (CUDA_R_16F, CUDA_R_32F).
+ */
+__kernel void gemm(
+    global f16 *A,    /* [M][K] row-major */
+    global f16 *B,    /* [K][N] row-major */
+    global f32 *C,    /* [M][N] row-major f32 accumulator */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 64;
+    i32 bn = block_x() * 64;
+    i32 tx = thread_x();
+
+    shared smem[32768];
+    shared tile<f16, 64, 32> sA at 0;
+    shared tile<f16, 32, 64> sB at 8192;
+
+    reg tile<f32, 32, 32> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 32) {
+        for (i32 e = tx; e < 2048; e = e + 128) {
+            i32 r = e / 32, c = e % 32;
+            sA[r][c] = A[(bm + r) * K + k + c];
+        }
+        for (i32 e = tx; e < 2048; e = e + 128) {
+            i32 r = e / 64, c = e % 64;
+            sB[r][c] = B[(k + r) * N + bn + c];
+        }
+        barrier();
+        mma(acc, sA, sB);
+        barrier();
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

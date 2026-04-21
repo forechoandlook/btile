@@ -127,6 +127,11 @@ static void x86_tile_reg_decl(const Sym *s, int has_init, const char *init_expr)
                              X86_SIMD_W, s->name, R, C);
     int nV = C / X86_SIMD_W;
 
+    /* AVX2 has 16 ymm registers; ≤14 keeps 2 free for broadcast + temps */
+    if (R * nV > 14)
+        fprintf(stderr, "btile warning: reg tile '%s': %d×%d = %d AVX2 regs > 14, may spill\n",
+                s->name, R, nV, R * nV);
+
     out_indent();
     emit("__m256 %s[%d][%d];\n", s->name, R, nV);
     if (has_init) {
@@ -345,19 +350,28 @@ static void x86_emit_pool(void) {
     indent_lvl--; out_indent(); emit("}\n");
 }
 
+/* prefetch(ptr) → _mm_prefetch with T0 hint (L1 cache). */
+static void x86_emit_prefetch(void) {
+    advance(); expect('(', "(");
+    char ptr[512]; parse_expr_into(ptr, sizeof(ptr));
+    expect(')', ")"); expect(';', ";");
+    out_indent(); emit("_mm_prefetch((const char*)(%s), _MM_HINT_T0);\n", ptr);
+}
+
 static const StmtPrim x86_stmt_prims[] = {
-    { "mma",     x86_emit_mma     },
-    { "barrier", x86_emit_barrier },
-    { "fence",   x86_emit_fence   },
-    { "store",   x86_emit_store   },
-    { "load",    x86_emit_load    },
-    { "pool",      x86_emit_pool  },
-    { "gather",    emit_gather    },  /* shared (btile.c) */
-    { "scatter",   emit_scatter   },
-    { "transpose", emit_transpose },
-    { "dequant",   emit_dequant   },
-    { "dequant4",  emit_dequant4  },
-    { "conv_mma",  emit_conv_mma  },
+    { "mma",      x86_emit_mma      },
+    { "barrier",  x86_emit_barrier  },
+    { "fence",    x86_emit_fence    },
+    { "store",    x86_emit_store    },
+    { "load",     x86_emit_load     },
+    { "prefetch", x86_emit_prefetch },
+    { "pool",       x86_emit_pool   },
+    { "gather",     emit_gather     },  /* shared (btile.c) */
+    { "scatter",    emit_scatter    },
+    { "transpose",  emit_transpose  },
+    { "dequant",    emit_dequant    },
+    { "dequant4",   emit_dequant4   },
+    { "conv_mma",   emit_conv_mma   },
     { NULL, NULL }
 };
 

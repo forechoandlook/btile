@@ -1,0 +1,39 @@
+/* benchmark/gemm_arm.btile — f32 GEMM benchmark kernel for ARM NEON.
+ * Tile: M=8, N=32, K=16.  reg tile 8×32 = 64 NEON regs (will spill; use for correctness).
+ * Optimised tile for no-spill: M=4, N=32, K=32 → 32 NEON regs.
+ *
+ * Build:
+ *   ./btile -b arm benchmark/gemm_arm.btile -o benchmark/gemm_arm_kernel.c
+ *   cc -O3 -march=native benchmark/gemm_arm_driver.c benchmark/gemm_arm_kernel.c \
+ *      -o benchmark/gemm_arm
+ *
+ * Reference:  cblas_sgemm (Accelerate.framework on macOS, OpenBLAS on Linux)
+ *   macOS:   -framework Accelerate
+ *   Linux:   -lopenblas
+ */
+__kernel void gemm(
+    global f32 *A,    /* [M][K] row-major */
+    global f32 *B,    /* [K][N] row-major */
+    global f32 *C,    /* [M][N] row-major */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 8;
+    i32 bn = block_x() * 32;
+
+    shared tile<f32,  8, 16> sA;
+    shared tile<f32, 16, 32> sB;
+    reg    tile<f32,  8, 32> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 16) {
+        for (i32 r = 0; r < 8; r = r + 1)
+            for (i32 c = 0; c < 16; c = c + 1)
+                sA[r][c] = A[(bm + r) * K + k + c];
+        for (i32 r = 0; r < 16; r = r + 1)
+            for (i32 c = 0; c < 32; c = c + 1)
+                sB[r][c] = B[(k + r) * N + bn + c];
+
+        mma(acc, sA, sB);
+    }
+
+    store(C + bm * N + bn, N, acc);
+}

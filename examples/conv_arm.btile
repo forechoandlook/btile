@@ -1,0 +1,62 @@
+/* conv_arm.btile — 直接 2D 卷积，ARM NEON 后端.
+ *
+ * 输入  input[C][H][W]        (通道优先，row-major)
+ * 权重  weight[OC][C][KH][KW]
+ * 输出  output[OC][OH][OW]    OH = H - KH + 1（stride=1，no padding）
+ *
+ * 每个 block 负责：
+ *   一个输出通道 boc（block_y）
+ *   一块输出空间 8×8（block_x 展开为 OW/8，block_z 展开为 OH/8）
+ *
+ * Tile: OH_tile=8, OW_tile=8, KH=3, KW=3（3×3 conv 为例）。
+ * acc[8][8] 对应 8×8 输出空间块，一次 conv_mma 覆盖一个输入通道的贡献。
+ *
+ * Launch: conv2d(input, weight, output, C, H, W, OC, KH, KW,
+ *                OW/8, OC, OH/8, tid, nthr)
+ *
+ * conv_mma(acc, patch, wt, sh, sw):
+ *   for khi, kwi:
+ *     for oh in [0,OH_tile):
+ *       for ow in [0,OW_tile): acc[oh][ow] += wt[khi][kwi] * patch[oh+khi][ow+kwi]
+ */
+__kernel void conv2d(
+    global f32 *input,
+    global f32 *weight,
+    global f32 *output,
+    i32 C, i32 H, i32 W,
+    i32 OC, i32 KH, i32 KW)
+{
+    i32 OH = H - KH + 1;
+    i32 OW = W - KW + 1;
+
+    i32 boc = block_y();           /* 当前输出通道索引 */
+    i32 boh = block_z() * 8;      /* 输出行起点 */
+    i32 bow = block_x() * 8;      /* 输出列起点 */
+
+    /* patch: 输入补丁窗口 (OH_tile + KH - 1) × (OW_tile + KW - 1) = 10×10 */
+    shared tile<f32, 10, 10> patch;
+    /* wt: 当前输入通道的权重 KH×KW */
+    shared tile<f32, 3, 3> wt;
+    /* acc: 8×8 输出空间累积 */
+    reg tile<f32, 8, 8> acc = 0;
+
+    for (i32 ic = 0; ic < C; ic = ic + 1) {
+
+        /* 加载输入补丁 [boh..boh+10][bow..bow+10] */
+        for (i32 r = 0; r < 10; r = r + 1)
+            for (i32 c = 0; c < 10; c = c + 1)
+                patch[r][c] = input[ic * H * W + (boh + r) * W + bow + c];
+
+        /* 加载权重 [boc][ic][0..KH][0..KW] */
+        for (i32 kh = 0; kh < 3; kh = kh + 1)
+            for (i32 kw = 0; kw < 3; kw = kw + 1)
+                wt[kh][kw] = weight[boc * C * 9 + ic * 9 + kh * 3 + kw];
+
+        conv_mma(acc, patch, wt, 1, 1);
+    }
+
+    /* 写出 output[boc][boh..boh+8][bow..bow+8] */
+    for (i32 r = 0; r < 8; r = r + 1)
+        for (i32 c = 0; c < 8; c = c + 1)
+            output[boc * OH * OW + (boh + r) * OW + bow + c] = acc[r][c];
+}
