@@ -1,0 +1,149 @@
+/* Warp-specialized Flash Attention v2 — PTX/CUDA backend.
+ * f16 QKV, f32 acc.  Br=16, Bc=64, d=64.  K pre-transposed: K_T[d][seq_len].
+ *
+ * Block = 64 threads = 2 warps:
+ *   warp 0 = PRODUCER (async_copy K and V tiles)
+ *   warp 1 = CONSUMER (mma QK, softmax, mma PV)
+ *
+ * Ping-pong K/V via two buffer pairs + 4 named barriers (ids 4..7; ids 0..3
+ * reserved for future kernel nesting).  Barrier participant count = 64.
+ *
+ * Shared memory (~44 KB):
+ *   sQ:    16×64 f16 at 0
+ *   sK0:   64×64 f16 at 2048
+ *   sV0:   64×64 f16 at 10240
+ *   sK1:   64×64 f16 at 18432
+ *   sV1:   64×64 f16 at 26624
+ *   s_tg:  16×64 f32 at 34816
+ *   o_tg:  16×64 f32 at 38912
+ *   p_tg:  16×64 f16 at 43008
+ *
+ * Launch: grid=(seq_len/16, heads, batch), block=(64, 1, 1).
+ * Requires: seq_len >= 128 and seq_len % 64 == 0.
+ */
+__kernel void flash_attn_ws(
+    global f16 *Q,
+    global f16 *K_T,
+    global f16 *V,
+    global f16 *Out,
+    i32 seq_len, i32 d,
+    f32 scale)
+{
+    i32 bq   = block_x() * 16;
+    i32 tx   = thread_x();       /* 0..63 */
+    i32 wid  = simd_group();     /* 0 or 1 */
+    i32 lane = simd_lane();
+
+    shared smem[45056];
+    shared tile<f16, 16, 64> sQ   at 0;
+    shared tile<f16, 64, 64> sK0  at 2048;
+    shared tile<f16, 64, 64> sV0  at 10240;
+    shared tile<f16, 64, 64> sK1  at 18432;
+    shared tile<f16, 64, 64> sV1  at 26624;
+    shared tile<f32, 16, 64> s_tg at 34816;
+    shared tile<f32, 16, 64> o_tg at 38912;
+    shared tile<f16, 16, 64> p_tg at 43008;
+
+    reg tile<f32, 16, 64> o = 0;
+
+    f32 m[16];
+    f32 l[16];
+    for (i32 i = 0; i < 16; i = i + 1) { m[i] = -1e38f; l[i] = 0.0f; }
+
+    /* Cooperative Q load (both warps, 64 threads). */
+    for (i32 e = tx; e < 1024; e = e + 64)
+        sQ[e / 64][e % 64] = Q[(bq + e / 64) * d + e % 64];
+    barrier();
+
+    if (wid == 0) {
+        /* ---- Producer warp: pipeline K + V tiles ---- */
+        for (i32 n = 0; n < seq_len; n = n + 64) {
+            i32 idx = (n / 64) & 1;
+
+            if (n >= 128) {
+                if (idx == 0) bar_wait(5, 64);
+                else          bar_wait(7, 64);
+            }
+
+            if (idx == 0) {
+                for (i32 e = lane; e < 4096; e = e + 32)
+                    sK0[e / 64][e % 64] = K_T[(e / 64) * seq_len + n + e % 64];
+                for (i32 e = lane; e < 4096; e = e + 32)
+                    sV0[e / 64][e % 64] = V[(n + e / 64) * d + e % 64];
+            } else {
+                for (i32 e = lane; e < 4096; e = e + 32)
+                    sK1[e / 64][e % 64] = K_T[(e / 64) * seq_len + n + e % 64];
+                for (i32 e = lane; e < 4096; e = e + 32)
+                    sV1[e / 64][e % 64] = V[(n + e / 64) * d + e % 64];
+            }
+            fence();    /* producer's writes visible before signalling full */
+
+            if (idx == 0) bar_arrive(4, 64);
+            else          bar_arrive(6, 64);
+        }
+    } else {
+        /* ---- Consumer warp: QK → softmax → PV ---- */
+        for (i32 n = 0; n < seq_len; n = n + 64) {
+            i32 idx = (n / 64) & 1;
+
+            if (idx == 0) bar_wait(4, 64);
+            else          bar_wait(6, 64);
+
+            reg tile<f32, 16, 64> s = 0;
+            if (idx == 0) mma(s, sQ, sK0);
+            else          mma(s, sQ, sK1);
+            fence();
+
+            store(&s_tg[0][0], 64, s);
+            fence();
+
+            for (i32 r = 0; r < 16; r = r + 1)
+                for (i32 c = lane; c < 64; c = c + 32)
+                    s_tg[r][c] = s_tg[r][c] * scale;
+
+            f32 s_max[16];
+            pool(max, cols, s_max, s_tg);
+            f32 m_new[16];
+            for (i32 r = 0; r < 16; r = r + 1)
+                m_new[r] = max(m[r], s_max[r]);
+
+            store(&o_tg[0][0], 64, o);
+            fence();
+            for (i32 r = 0; r < 16; r = r + 1) {
+                f32 alpha = exp(m[r] - m_new[r]);
+                for (i32 c = lane; c < 64; c = c + 32)
+                    o_tg[r][c] = o_tg[r][c] * alpha;
+            }
+            fence();
+            load(o, &o_tg[0][0], 64);
+
+            for (i32 r = 0; r < 16; r = r + 1)
+                for (i32 c = lane; c < 64; c = c + 32)
+                    p_tg[r][c] = half(exp(s_tg[r][c] - m_new[r]));
+
+            f32 p_sum[16];
+            pool(sum, cols, p_sum, p_tg);
+            for (i32 r = 0; r < 16; r = r + 1) {
+                l[r] = exp(m[r] - m_new[r]) * l[r] + p_sum[r];
+                m[r] = m_new[r];
+            }
+
+            fence();
+            if (idx == 0) mma(o, p_tg, sV0);
+            else          mma(o, p_tg, sV1);
+
+            /* Signal "K/V buffer is consumed" so producer may overwrite. */
+            if (idx == 0) bar_arrive(5, 64);
+            else          bar_arrive(7, 64);
+        }
+
+        /* Final normalise + writeback. */
+        store(&o_tg[0][0], 64, o);
+        fence();
+        for (i32 e = lane; e < 1024; e = e + 32) {
+            i32 r = e / 64;
+            i32 c = e % 64;
+            Out[(bq + r) * d + c] = half(o_tg[r][c] / l[r]);
+        }
+    }
+}

@@ -29,11 +29,19 @@ __kernel void gemm_pingpong(
 
     reg tile<f32, 16, 64> acc = 0;
 
-    /* Prefetch k=0 into buffer 0 */
-    for (i32 r = 0; r < 16; r = r + 1)
-        async_copy(&sA0[r][0], A + (bm + r) * K + 0, 128);
-    for (i32 r = 0; r < 64; r = r + 1)
-        async_copy(&sB0[r][0], B + r * N + bn, 128);
+    /* cp.async requires per-lane chunks ∈ {4,8,16}B.  16B = 8 f16.
+     * sA[16][64] = 128 chunks, 32 threads × 4.
+     * sB[64][64] = 512 chunks, 32 threads × 16. */
+    for (i32 j = 0; j < 4; j = j + 1) {
+        i32 ch = tx * 4 + j;
+        i32 r = ch / 8, c = (ch & 7) * 8;
+        async_copy(&sA0[r][c], A + (bm + r) * K + c, 16);
+    }
+    for (i32 j = 0; j < 16; j = j + 1) {
+        i32 ch = tx * 16 + j;
+        i32 r = ch / 8, c = (ch & 7) * 8;
+        async_copy(&sB0[r][c], B + r * N + bn + c, 16);
+    }
 
     for (i32 k = 0; k < K; k = k + 64) {
 
@@ -45,17 +53,27 @@ __kernel void gemm_pingpong(
         if (k + 64 < K) {
             i32 kn = k + 64;
             if ((k / 64) % 2 == 0) {
-                /* buf 0 in use → prefetch into buf 1 */
-                for (i32 r = 0; r < 16; r = r + 1)
-                    async_copy(&sA1[r][0], A + (bm + r) * K + kn, 128);
-                for (i32 r = 0; r < 64; r = r + 1)
-                    async_copy(&sB1[r][0], B + (kn + r) * N + bn, 128);
+                for (i32 j = 0; j < 4; j = j + 1) {
+                    i32 ch = tx * 4 + j;
+                    i32 r = ch / 8, c = (ch & 7) * 8;
+                    async_copy(&sA1[r][c], A + (bm + r) * K + kn + c, 16);
+                }
+                for (i32 j = 0; j < 16; j = j + 1) {
+                    i32 ch = tx * 16 + j;
+                    i32 r = ch / 8, c = (ch & 7) * 8;
+                    async_copy(&sB1[r][c], B + (kn + r) * N + bn + c, 16);
+                }
             } else {
-                /* buf 1 in use → prefetch into buf 0 */
-                for (i32 r = 0; r < 16; r = r + 1)
-                    async_copy(&sA0[r][0], A + (bm + r) * K + kn, 128);
-                for (i32 r = 0; r < 64; r = r + 1)
-                    async_copy(&sB0[r][0], B + (kn + r) * N + bn, 128);
+                for (i32 j = 0; j < 4; j = j + 1) {
+                    i32 ch = tx * 4 + j;
+                    i32 r = ch / 8, c = (ch & 7) * 8;
+                    async_copy(&sA0[r][c], A + (bm + r) * K + kn + c, 16);
+                }
+                for (i32 j = 0; j < 16; j = j + 1) {
+                    i32 ch = tx * 16 + j;
+                    i32 r = ch / 8, c = (ch & 7) * 8;
+                    async_copy(&sB0[r][c], B + (kn + r) * N + bn + c, 16);
+                }
             }
         }
 

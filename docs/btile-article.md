@@ -306,41 +306,91 @@ btile [ptx] kernel 'gemm': smem=49152 reg=4096B/thr mma=2(R1,K4,C4)
 
 ---
 
-## 五、后续优化方向
+## 五、尝试突破 86.5% 的四个实验（以及为什么三个不工作）
 
-### 到 95%：warp specialization
+到 86.5% 以后，花了半天试图再挤 7-10% 追平 cuBLAS。结果：**三个实验证明 Ada 架构在这里就是天花板**，一个实验在错误的 kernel 上赢了 3.6×。诚实记录：
 
-CUTLASS 和 cuBLAS 剩下的 7-10% 来自 **producer/consumer warp 分工**：
+### 实验 1：GEMM warp specialization（负结果，回退 30%）
 
-- 2 个 warp 专门跑 `async_copy`（producer）
-- 6 个 warp 专门跑 mma（consumer）
-- 用 `mbarrier` 跨 warp 同步
+按最初预想：2 producer warp + 8 consumer warp，用 PTX named barrier（`bar.sync id, n` / `bar.arrive id, n`）做 producer→consumer 的 full/empty 握手。加了两条 statement primitive `bar_wait(id, n)` / `bar_arrive(id, n)`，写了 10 warp / 320 thread 版本。
 
-这让 compute 和 memory 完全独立运行，scheduler 永远有 divergent warp 可以切换。但 DSL 里要表达它需要一个新构造：
+结果 **57.9%（vs 86.3% 基线）**。理由事后清楚：
 
-```btile
-warp_specialize {
-    producer(warps=[0,1]) { async_copy...; async_commit; mbarrier.arrive; }
-    consumer(warps=[2..7]) { mbarrier.wait; mma...; }
-}
-```
+- **Ada 没有 Hopper 的 `setmaxnreg`**——无法让 consumer 拿到 producer 让出的寄存器。Hopper WS 的大招在 Ada 上不存在。
+- **Ada 没有 TMA（`cp.async.bulk`）和 wgmma（异步 mma）**。这两条才是 WS 真正能解耦 compute/memory 的前提。
+- Ada 上 WS 能做的只剩"把 `__syncthreads` 换成 `bar.sync`"，但 baseline 的 barrier 成本本来就 ~10 cycle，不是瓶颈。
+- 加 producer warp 反而让每 warp 发射 cp.async 数量翻倍（6→24），issue 时间拉长。
 
-DSL 复杂度 +30%。Bellard 原则是**不做**——要达到 95% 的人应该直接用 CUTLASS。
+**结论**：原文猜测的"95% via WS"隐含假设了 Hopper。Ada 上不成立。保留 primitive（Flash Attention 用上了，见实验 4），删除 WS GEMM 变体。
 
-### 其他容易的方向
+### 实验 2：emitter 里的 dual-accumulator（负结果，回退 13%）
 
-- **`stmatrix` 输出**（sm_90+）：store epilog 从 `st.global.v2` 换成 `stmatrix`，预计 +2-3%。需要 PTX 后端加一个 statement primitive。
-- **CDNA HIP benchmark**：现在 HIP 后端只有 .btile 编译过，没有在 AMD GPU 上跑过正确性和性能。需要 rocBLAS driver。
-- **f16 acc（sm_89 上 TC 吞吐翻倍）**：`mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` MmaRule 已经在表里，改 `.btile` 的 `reg tile<f16, ...>` 就能用。
-- **Auto-tuning**：把 BM / BN / K / num_warps 做成模板参数，跑一遍网格搜索挑最优。但这需要改 btile 支持参数化 kernel，~300 行工作量。
+理论上 `acc += A×B` 的 K-chain 有 RAW 依赖，16 cycle mma 延迟暴露。改 `ptx_emit_mma()` 让偶数 ki 写 `acc`、奇数 ki 写 shadow `_sh`，loop 末加一把 `acc += _sh`。两条独立链能让硬件 pipeline 更满。
 
-### DSL 本身的演化
+结果 **75.6%**。ptxas 在 `-O3` 下**已经做了这个调度**——它看到独立的 mma 输出寄存器就会 reorder。我手写的 dual-acc 只是多占了一倍寄存器 + 多一次 ldmatrix，反而破坏了 ptxas 的调度空间。回退。
 
-btile 目前只做过 GEMM + flash attention。真正的测试是：
+**教训**：**不要和 nvcc -O3 ptxas 比赛它已经做好的事**。Bellard 式优化 ≠ 绕开编译器；要先 `cuobjdump -sass` 看 ptxas 实际输出了什么，再决定要不要手动介入。
 
-- **sparse / moe kernel**：需要 gather/scatter 的能力，已有原语但没实战。
-- **RNN / kv-cache**：需要跨 block 的持久化 tile。
-- **reduction-heavy kernel**（batchnorm、layernorm）：需要更高效的跨 warp reduce。
+### 实验 3：1-barrier-per-iter 软件流水（负结果，2-buffer 不可行）
+
+baseline 每 k-iter 2 个 `__syncthreads()`。尝试重排：pre-loop 双预取 + 把 prefetch 挪到 mma 之后，合并成 1 个 barrier。
+
+PTX 内存模型分析后发现：2 buffer + 1 barrier 下，**当前 iter 的 cross-warp prefetch 和 mma 读会 race 在同一个 buf**（UB，即使时间上 cp.async 比 mma 慢 ~1000 cycle 也不能依赖）。要做必须 3 buffer，72KB smem，occupancy 从 2 block/SM 掉到 1 block/SM，不值。
+
+**教训**：PTX 内存模型是明文的，不靠"实际上 cp.async 很慢所以没事"的直觉推理。Race = Race。
+
+### 实验 4：Flash Attention v2 + warp specialization（**正结果，3.6×**）
+
+同一套 `bar_wait` / `bar_arrive` primitive，换到 Flash Attention 上。baseline FA kernel 用 **scalar shared-memory 写**载入 K/V（不是 async_copy），load 和 compute 完全串行。WS 变体：1 producer warp 专门加载下一个 K/V tile，1 consumer warp 做 QK + softmax + PV。
+
+| seq | baseline | WS | 加速 |
+|-----|----------|-----|------|
+| 256 | 252 GFLOPS | 794 | 3.15× |
+| 2048 | 2118 | 8388 | 3.96× |
+| 4096 | 4245 | 15420 | 3.63× |
+| 8192 | 4343 | 15606 | 3.59× |
+
+**教训**：WS 的收益来源不是"warp 分工"本身，而是**把阻塞 load 变成并行 load**。基线 GEMM 已经在 async_copy，WS 没空间加；基线 Flash Attention 在 scalar load，WS 把这 50% 时间并行掉了。**架构优化只在瓶颈正确的地方有用**。
+
+### 实验 5（未做）：f16 accumulator
+
+原文说"改一行就能用"是错的。`reg tile<f16, ...>` 会走 `ptx_tile_reg_decl` 的代码路径，当前实现写死 `float acc[][][][4]` + `"+f"` 约束。PTX 的 `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` 要求 D/C 是 2 个 `.f16x2` 寄存器（即 2 个 u32，打包 4 个 f16），需要 `"+r"` 约束和 `unsigned int acc[...][2]` 存储。
+
+要做需要改 4 处 emitter（reg_decl / mma / store / load）共 ~100 行。潜力真实：Ada f16→f16 TC 峰值 330 TFLOPS（f16→f32 的 2×），按当前 80% 效率推算能到 **~264 TFLOPS**。L2 ceiling（AI=42.7 × 7 TB/s ≈ 299 TFLOPS）也够。
+
+没做的原因：(a) 100 行不是"一行"，是真活；(b) K=4096 + f16 acc 有数值溢出风险，需要在真实输入上跑 correctness 才能确认，不是 free lunch；(c) 收益 1 个 dtype 能用，工作量上比加新后端（x86 AVX-512）收益窄。
+
+**留给后续**：愿意投入的人可以拿到 ~2× GEMM 吞吐。
+
+### 总结表
+
+| 实验 | DSL 改动 | 结果 | 教训 |
+|------|---------|------|------|
+| WS GEMM | +2 primitive | -30% | Ada 缺 Hopper 特性，WS 场景不成立 |
+| Dual-acc emitter | +30 行 emitter | -13% | 不和 ptxas 争它已做的事 |
+| 1-barrier 重排 | 纯 .btile | 理论否决 | PTX 内存模型不能靠"时间常识"规避 |
+| FA WS | 纯 .btile | +3.6× | 找对瓶颈再用架构优化 |
+| f16 acc | +100 行 emitter | 未做 | 有机会 ~2×，但需精度验证 |
+
+---
+
+## 六、后续优化方向
+
+**Ada 上再追 cuBLAS**：从数据看 86.5% 基本是底，除了 f16 acc 这条 ~2× 的非常规路。
+
+**跨平台扩展**：
+
+- **x86 AVX-512 VNNI**：现 x86 后端只有 AVX2 f32。加 `vdpbf16ps` 指令支持 bf16 路径，一条 MmaRule 能带起 bf16 GEMM。~50 行。
+- **CDNA HIP 实测**：HIP 后端编译通过但没上过 MI250/MI300，缺 rocBLAS driver。
+- **stmatrix 输出**（sm_90+）：store epilog 换 `stmatrix`，预计 +2-3%，但 4090 没有。
+- **Auto-tuning**：BM/BN/K/num_warps 模板化 + 网格搜索。~300 行，但能让一个 kernel 自适应各种规模。
+
+**DSL 演化的试金石**：
+
+btile 目前只在 GEMM + Flash Attention 上打磨。下一批算子：
+- **sparse / moe**：已有 gather/scatter 但没实战
+- **RNN / kv-cache**：跨 block 持久化 tile
+- **batchnorm / layernorm**：reduction-heavy，可能暴露 warp reduce 原语不足
 
 如果所有这些都能用现有 primitive 组合出来，btile 设计就是成功的。如果需要加 10 个新 primitive，那就是 DSL 抽象不对。
 
@@ -352,7 +402,7 @@ btile 目前只做过 GEMM + flash attention。真正的测试是：
 
 这不是 SOTA。SOTA 是 CUTLASS 的 95%+，代价是 50k 行 C++ 模板。如果你的目标是替代 cuBLAS，别用 btile；如果目标是快速实验新算子、理解 tile 级优化、或者在非 NVIDIA 平台上写高性能代码，btile 是个合理的起点。
 
-更重要的是：**btile 让硬件优化变得可以迭代**。不需要切换语言、不需要等几分钟的 MLIR 编译、不需要读 50 层抽象——改一行 `.btile`，1 秒重编译，跑，看数字，重复。这是 Bellard 工具链的精神。
+更重要的是：**btile 让硬件优化变得可以迭代**。不需要切换语言、不需要等几分钟的 MLIR 编译、不需要读 50 层抽象——改一行 `.btile`，1 毫秒重编译，跑，看数字，重复。这是 Bellard 工具链的精神。
 
 代码、benchmark、所有实验中间结果都在 git 里：每一个 commit 都对应一个性能数字。走这条路径是可复现的。
 

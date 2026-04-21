@@ -1,0 +1,10 @@
+.git/
+btile
+*.o
+*.metal
+benchmark/bench_128x64
+benchmark/*_bin
+benchmark/fa_check
+*.tar.gz
+examples/*.metal
+examples/*.hip

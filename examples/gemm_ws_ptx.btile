@@ -1,0 +1,103 @@
+/* Warp-specialized GEMM — PTX/CUDA backend.
+ * f16 A×B → f32 C.  Tile: M_tile=16, N_tile=64, K_tile=64.
+ *
+ * Block = 64 threads = 2 warps:
+ *   warp 0 = PRODUCER (async_copy into shared)
+ *   warp 1 = CONSUMER (mma from shared into acc)
+ *
+ * Ping-pong via two shared-memory buffer pairs + 4 named barriers:
+ *   bar 0: buf0 full   (producer arrives → consumer waits)
+ *   bar 1: buf0 empty  (consumer  arrives → producer waits)
+ *   bar 2: buf1 full
+ *   bar 3: buf1 empty
+ * Each barrier participant count = 64 (both warps must reach it).
+ *
+ * Shared memory (20 KB):
+ *   sA0: tile<f16,16,64> at 0      (2048 B)
+ *   sB0: tile<f16,64,64> at 2048   (8192 B)
+ *   sA1: tile<f16,16,64> at 10240  (2048 B)
+ *   sB1: tile<f16,64,64> at 12288  (8192 B)
+ *
+ * Launch: grid=(N/64, M/16, 1), block=(64, 1, 1).
+ * Requires: K >= 128, K % 64 == 0, M % 16 == 0, N % 64 == 0.
+ */
+__kernel void gemm_ws(
+    global f16 *A,
+    global f16 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 16;
+    i32 bn = block_x() * 64;
+    i32 wid  = simd_group();     /* 0 = producer, 1 = consumer */
+    i32 lane = simd_lane();
+
+    shared smem[20480];
+    shared tile<f16, 16, 64> sA0 at 0;
+    shared tile<f16, 64, 64> sB0 at 2048;
+    shared tile<f16, 16, 64> sA1 at 10240;
+    shared tile<f16, 64, 64> sB1 at 12288;
+
+    reg tile<f32, 16, 64> acc = 0;
+
+    if (wid == 0) {
+        /* ---- Producer warp ---- */
+        for (i32 k = 0; k < K; k = k + 64) {
+            i32 idx = (k / 64) & 1;
+
+            /* Wait for consumer to finish with the buffer we're about to reuse
+             * (only starting from the 3rd k-tile; first 2 tiles go into fresh
+             * buffers that consumer hasn't touched yet). */
+            if (k >= 128) {
+                if (idx == 0) bar_wait(1, 64);
+                else          bar_wait(3, 64);
+            }
+
+            /* cp.async requires per-lane chunks ∈ {4,8,16}B.  16B = 8 f16.
+             * sA: 16×64/8 = 128 chunks → 4 per lane.
+             * sB: 64×64/8 = 512 chunks → 16 per lane. */
+            if (idx == 0) {
+                for (i32 e = lane; e < 128; e = e + 32) {
+                    i32 r = e / 8;  i32 c = (e & 7) * 8;
+                    async_copy(&sA0[r][c], A + (bm + r) * K + k + c, 16);
+                }
+                for (i32 e = lane; e < 512; e = e + 32) {
+                    i32 r = e / 8;  i32 c = (e & 7) * 8;
+                    async_copy(&sB0[r][c], B + (k + r) * N + bn + c, 16);
+                }
+            } else {
+                for (i32 e = lane; e < 128; e = e + 32) {
+                    i32 r = e / 8;  i32 c = (e & 7) * 8;
+                    async_copy(&sA1[r][c], A + (bm + r) * K + k + c, 16);
+                }
+                for (i32 e = lane; e < 512; e = e + 32) {
+                    i32 r = e / 8;  i32 c = (e & 7) * 8;
+                    async_copy(&sB1[r][c], B + (k + r) * N + bn + c, 16);
+                }
+            }
+            async_commit();
+            async_wait(0);
+
+            /* Signal "this buffer is full"; consumer warp is waiting on it. */
+            if (idx == 0) bar_arrive(0, 64);
+            else          bar_arrive(2, 64);
+        }
+    } else {
+        /* ---- Consumer warp ---- */
+        for (i32 k = 0; k < K; k = k + 64) {
+            i32 idx = (k / 64) & 1;
+
+            if (idx == 0) {
+                bar_wait(0, 64);        /* wait buf0 full */
+                mma(acc, sA0, sB0);
+                bar_arrive(1, 64);      /* signal buf0 empty */
+            } else {
+                bar_wait(2, 64);
+                mma(acc, sA1, sB1);
+                bar_arrive(3, 64);
+            }
+        }
+
+        store(C + bm * N + bn, N, acc);
+    }
+}

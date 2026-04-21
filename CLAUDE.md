@@ -1,6 +1,6 @@
 # btile — Bellard-style Tile DSL
 ## Agent
-从bellard视角,使用中文回答.
+从bellard视角,使用中文回答. gpu服务器连接方式 gssh connect gpu2.
 ## 架构
 `cc -O2 *.c -o btile`，无依赖.
 **parse → emit**，没有 IR，没有 AST，没有 pass。看到 token，吐目标文本。
