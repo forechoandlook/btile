@@ -1,14 +1,19 @@
-/* btile_emit.c — backend vtable infrastructure and shared element-wise emitters.
+/* btile_emit.c — backend vtable lookup helpers and shared element-wise emitters.
  *
- * Provides: BE, find_simd_mat(), find_mma_rule(), emit_swz_col(),
+ * Provides: find_simd_mat(), find_mma_rule(),
  *           btile_func_prims_msl[], btile_func_prims_ptx[],
- *           emit_primitive_expr(), emit_primitive_stmt(),
  *           emit_gather(), emit_scatter(), emit_transpose(),
  *           emit_dequant(), emit_dequant4(), emit_conv_mma().
  *
- * Element-wise primitives (gather / scatter / …) share one lane-stride
- * loop skeleton (emit_elem_loop_open) and use parse_tile_ident() to read
- * a shared-tile name from the token stream.  Both helpers are internal.
+ * Internal: emit_elem_loop_open(), parse_tile_ident().
+ *
+ * Depends on btile.c for: emit(), out_indent(), BE, sym_lookup(),
+ *   parse_expr_into().  Depends on btile_lex.c (via btile.h) for:
+ *   cur, advance(), expect(), die().
+ *
+ * Stmt dispatch (emit_primitive_stmt) and expr dispatch
+ * (emit_primitive_expr) live in btile.c — this keeps the dependency
+ * arrow one-way: btile_emit.c → btile.c, never the reverse.
  */
 
 #include "btile.h"
@@ -16,10 +21,8 @@
 #include <stdio.h>
 
 /* =============================================================== *
- *  § 4  Backend vtable — generic infrastructure
+ *  § 4a  Backend vtable lookup helpers
  * =============================================================== */
-
-const Backend *BE;
 
 const SimdMat *find_simd_mat(int dt, int r, int c) {
     for (const SimdMat *m = BE->simd_mats; m->mat_type; m++)
@@ -34,25 +37,9 @@ const MmaRule *find_mma_rule(int acc, int a, int b, int r, int k, int c) {
     return NULL;
 }
 
-static int log2i(int n) { int r = 0; while (n > 1) { n >>= 1; r++; } return r; }
-
-/* Single source of truth for swizzle address math. Used by the PTX mma
- * emitter (ldmatrix) and the user-level `swz()` expression primitive, so
- * writer and reader always agree on the XOR formula. */
-void emit_swz_col(const Sym *s, const char *row, const char *col) {
-    if (!s || s->swizzle_bits <= 0) { emit("(%s)", col); return; }
-    int B     = s->swizzle_bits;
-    int shift = log2i(s->shape[1]) - B;
-    int mask  = (1 << B) - 1;
-    if (shift < 0) die("swizzle: %d bits too many for %d-col tile '%s'",
-                       B, s->shape[1], s->name);
-    emit("((%s) ^ (((%s) & %d) << %d))", col, row, mask, shift);
-}
-
 /* ---- Portable warp-primitive function rewrites (single source of truth) --
  *
- * GPU backends reference these arrays rather than each defining their own,
- * so adding or renaming a portable warp primitive is a one-line change here.
+ * GPU backends reference these arrays rather than each defining their own.
  *
  * MSL:  _sync variants drop the mask (Metal SIMD always acts on active lanes).
  * PTX:  non-_sync variants prepend __activemask(); _sync variants pass the
@@ -91,101 +78,18 @@ const FuncPrim btile_func_prims_ptx[] = {
     { NULL, NULL, NULL, 0 }
 };
 
-/* Dispatch ExprPrim table: name() → replacement string */
-int emit_primitive_expr(void) {
-    if (cur.kind != TK_ID || peek_kind() != '(') return 0;
-    for (const ExprPrim *p = BE->expr_prims; p->name; p++) {
-        if (!strcmp(p->name, cur.str)) {
-            advance(); expect('(', "("); expect(')', ")");
-            emit("%s", p->replacement);
-            return 1;
-        }
-    }
-    return 0;
-}
+/* =============================================================== *
+ *  § 4b  Shared element-wise emitters
+ * =============================================================== */
 
-/* vec_store<N>(dst_ptr, offset_bytes, src_ptr)
- *   Stores N consecutive floats from src_ptr to dst_ptr+offset_bytes.
- *   GPU: emits a float2/float4 cast (compiler → ld/st.global.v2/v4).
- *   CPU: emits N scalar stores (compiler → SIMD via -O3 autovectorisation). */
-static void emit_vec_store_load(int is_store) {
-    advance();
-    if (cur.kind != '<') die("line %d: vec_%s: expected '<N>'", cur.line, is_store?"store":"load");
-    advance();
-    if (cur.kind != TK_INT) die("line %d: vec_%s: expected vector width", cur.line, is_store?"store":"load");
-    int N = (int)cur.ival;
-    if (N != 1 && N != 2 && N != 4)
-        die("line %d: vec_%s: N must be 1, 2, or 4", cur.line, is_store?"store":"load");
-    advance();
-    if (!consume_gt()) die("line %d: vec_%s: expected '>'", cur.line, is_store?"store":"load");
-
-    expect('(', "(");
-    char dst[512]; parse_expr_into(dst, sizeof(dst)); expect(',', ",");
-    char off[256]; parse_expr_into(off, sizeof(off)); expect(',', ",");
-    char src[512]; parse_expr_into(src, sizeof(src));
-    expect(')', ")"); expect(';', ";");
-
-    const char *vtype = N == 4 ? "float4" : N == 2 ? "float2" : "float";
-
-    out_indent();
-    if (BE->lane_expr) {
-        /* GPU backends: cast to vector pointer; compiler emits ld/st.global.vN */
-        if (is_store) {
-            if (!strcmp(BE->id, "msl"))
-                emit("*((device %s*)((device char*)(%s) + (%s))) = *((%s*)(%s));\n",
-                     vtype, dst, off, vtype, src);
-            else
-                emit("*((%s*)((char*)(%s) + (%s))) = *(const %s*)(%s);\n",
-                     vtype, dst, off, vtype, src);
-        } else {
-            if (!strcmp(BE->id, "msl"))
-                emit("*((%s*)(%s)) = *((const device %s*)((const device char*)(%s) + (%s)));\n",
-                     vtype, dst, vtype, src, off);
-            else
-                emit("*((%s*)(%s)) = *(const %s*)((const char*)(%s) + (%s));\n",
-                     vtype, dst, vtype, src, off);
-        }
-    } else {
-        /* CPU backends: N scalar moves, let -O3 autovectorise */
-        if (is_store) {
-            emit("{ const float *_vs = (const float*)(%s);\n", src);
-            out_indent(); emit("  float *_vd = (float*)((char*)(%s) + (%s));\n", dst, off);
-            for (int i = 0; i < N; i++) { out_indent(); emit("  _vd[%d] = _vs[%d];\n", i, i); }
-            out_indent(); emit("}\n");
-        } else {
-            emit("{ const float *_vs = (const float*)((const char*)(%s) + (%s));\n", src, off);
-            out_indent(); emit("  float *_vd = (float*)(%s);\n", dst);
-            for (int i = 0; i < N; i++) { out_indent(); emit("  _vd[%d] = _vs[%d];\n", i, i); }
-            out_indent(); emit("}\n");
-        }
-    }
-}
-
-/* Dispatch StmtPrim table; also handles vec_store<N>/vec_load<N>. */
-int emit_primitive_stmt(void) {
-    if (cur.kind != TK_ID) return 0;
-    /* vec_store<N> / vec_load<N>: shared vector primitives with template param */
-    if (peek_kind() == '<') {
-        if (!strcmp(cur.str, "vec_store")) { emit_vec_store_load(1); return 1; }
-        if (!strcmp(cur.str, "vec_load"))  { emit_vec_store_load(0); return 1; }
-    }
-    if (peek_kind() != '(') return 0;
-    for (const StmtPrim *p = BE->stmt_prims; p->name; p++) {
-        if (!strcmp(p->name, cur.str)) { p->fn(); return 1; }
-    }
-    return 0;
-}
-
-/* ----- shared lane-stride element iterator -----------------------
- * Every element-wise primitive (gather, scatter, transpose, dequant,
- * dequant4, conv_mma) has the same skeleton:
+/* Shared lane-stride element iterator skeleton:
  *
  *     for (int __r = 0; __r < R; __r++)
  *       for (int __c = lane; __c < C; __c += simd_w)
  *           BODY(__r, __c);
  *
- * On GPU backends lane = BE->lane_expr, simd_w = 32; on CPU backends
- * lane = 0, simd_w = 1 and the inner loop is dense (auto-vectorised). */
+ * GPU: lane = BE->lane_expr, simd_w = 32.
+ * CPU: lane = 0, simd_w = 1 → dense loop, auto-vectorised by -O3. */
 static void emit_elem_loop_open(int R, int C) {
     out_indent();
     emit("for (int __r = 0; __r < %d; __r++)\n", R);

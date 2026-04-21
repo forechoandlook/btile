@@ -11,7 +11,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 
-/* ---- output buffer (defined in btile_lex.c) --------------------- */
+/* ---- output buffer (defined in btile.c) ------------------------- */
 extern char *out_buf;
 extern int   out_len;
 extern int   indent_lvl;
@@ -166,14 +166,14 @@ const MmaRule *find_mma_rule(int acc, int a, int b, int r, int k, int c);
  * expression primitive.  Callers should wrap this in '[' ']' themselves. */
 void emit_swz_col(const Sym *s, const char *row_expr, const char *col_expr);
 
-/* ---- parser↔emit bridge (defined in btile_emit.c) --------------- */
-int emit_primitive_expr(void);
-int emit_primitive_stmt(void);
+/* ---- emit dispatch (defined in btile.c) ------------------------- */
+int emit_primitive_expr(void);   /* dispatches BE->expr_prims table */
+int emit_primitive_stmt(void);   /* dispatches BE->stmt_prims table + vec_store/load */
 
-/* ---- shared stmt primitives ------------------------------------- *
- * These live in btile.c but are registered by every backend through
- * its stmt_prims table.  They use BE->lane_expr / BE->simd_w to decide
- * whether to emit a lane-strided GPU loop or a dense CPU loop. */
+/* ---- shared element-wise emitters (defined in btile_emit.c) ----- *
+ * Registered by every backend through its stmt_prims table.
+ * They use BE->lane_expr / BE->simd_w to choose GPU lane-stride or
+ * CPU dense loop. */
 void emit_gather(void);
 void emit_scatter(void);
 void emit_transpose(void);
@@ -181,7 +181,7 @@ void emit_dequant(void);
 void emit_dequant4(void);
 void emit_conv_mma(void);
 
-/* ---- portable warp-primitive FuncPrim tables (defined in btile.c) --- */
+/* ---- portable warp-primitive FuncPrim tables (defined in btile_emit.c) --- */
 extern const FuncPrim btile_func_prims_msl[];
 extern const FuncPrim btile_func_prims_ptx[];
 
@@ -190,5 +190,6 @@ extern const Backend backend_msl;
 extern const Backend backend_ptx;
 extern const Backend backend_x86;
 extern const Backend backend_arm;
+extern const Backend backend_hip;
 
 #endif /* BTILE_H */

@@ -1,8 +1,10 @@
-/* btile_lex.c — output buffer, error handling, and lexer.
+/* btile_lex.c — lexer (token scanner).
  *
- * Provides: die(), emit(), out_indent(), out_init(), lex_init(),
- *           advance(), peek_kind(), accept(), expect(), consume_gt().
- * All are declared in btile.h and called from btile.c / btile_emit.c.
+ * Provides: die(), lex_init(), advance(), peek_kind(), accept(),
+ *           expect(), consume_gt(), cur.
+ * All declared in btile.h; used by btile.c and btile_emit.c.
+ *
+ * Output buffer (emit/out_buf) lives in btile.c, not here.
  */
 
 #include "btile.h"
@@ -13,7 +15,7 @@
 #include <stdarg.h>
 
 /* =============================================================== *
- *  § 0  Utilities — error + output buffer
+ *  Error reporting
  * =============================================================== */
 
 void die(const char *fmt, ...) {
@@ -25,46 +27,8 @@ void die(const char *fmt, ...) {
     exit(1);
 }
 
-char *out_buf = NULL;
-int   out_len = 0;
-int  indent_lvl = 0;
-static int out_cap = 0;
-
-static void out_grow(int need) {
-    if (out_len + need <= out_cap) return;
-    int newcap = out_cap ? out_cap * 2 : 65536;
-    while (newcap < out_len + need) newcap *= 2;
-    char *nb = realloc(out_buf, newcap);
-    if (!nb) die("oom");
-    out_buf = nb; out_cap = newcap;
-}
-
-void out_init(void) {
-    out_buf = malloc(65536);
-    if (!out_buf) die("oom");
-    out_cap = 65536; out_len = 0;
-}
-
-void out_indent(void) {
-    int spaces = indent_lvl * 4;
-    out_grow(spaces + 1);
-    for (int i = 0; i < spaces; i++)
-        out_buf[out_len++] = ' ';
-}
-
-void emit(const char *fmt, ...) {
-    for (;;) {
-        va_list ap; va_start(ap, fmt);
-        int n = vsnprintf(out_buf + out_len, out_cap - out_len, fmt, ap);
-        va_end(ap);
-        if (n < 0) die("vsnprintf error");
-        if (out_len + n < out_cap) { out_len += n; return; }
-        out_grow(n + 1);
-    }
-}
-
 /* =============================================================== *
- *  § 1  Lexer
+ *  Lexer
  * =============================================================== */
 
 typedef struct { const char *s; int tk; } Kw;

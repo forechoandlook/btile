@@ -6,9 +6,11 @@
  * No IR, no AST, no passes. Parse -> emit.  Backends live in
  * backend_<id>.c and register through `const Backend backend_<id>`.
  *
- * This file: types, symbol table, recursive-descent parser, driver.
- * btile_lex.c:  output buffer + lexer.
- * btile_emit.c: backend vtable helpers + shared element-wise emitters.
+ * This file: output buffer, emit dispatch, types, symbol table,
+ *            recursive-descent parser, driver.
+ * btile_lex.c:  die() + lexer (token scanner only).
+ * btile_emit.c: backend vtable lookup + shared element-wise emitters.
+ *               Depends on this file; this file has no direct calls into it.
  */
 
 #include "btile.h"
@@ -16,6 +18,48 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+
+/* =============================================================== *
+ *  § 1  Output buffer  (exported via btile.h for btile_emit.c)
+ * =============================================================== */
+
+char *out_buf    = NULL;
+int   out_len    = 0;
+static int out_cap = 0;
+int   indent_lvl = 0;
+
+const Backend *BE;
+
+static void out_grow(int need) {
+    if (out_len + need <= out_cap) return;
+    int nc = out_cap ? out_cap * 2 : 65536;
+    while (nc < out_len + need) nc *= 2;
+    out_buf = realloc(out_buf, nc);
+    if (!out_buf) die("oom: output buffer");
+    out_cap = nc;
+}
+
+void out_init(void) {
+    if (!out_buf) { out_buf = malloc(65536); out_cap = 65536; }
+    out_len = 0;
+}
+
+void out_indent(void) {
+    for (int i = 0; i < indent_lvl; i++) emit("    ");
+}
+
+void emit(const char *fmt, ...) {
+    va_list ap;
+    int n;
+    for (;;) {
+        va_start(ap, fmt);
+        n = vsnprintf(out_buf + out_len, out_cap - out_len, fmt, ap);
+        va_end(ap);
+        if (n >= 0 && out_len + n < out_cap) break;
+        out_grow(out_len + (n > 0 ? n : 1024) + 1);
+    }
+    out_len += n;
+}
 
 static char *slurp(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -111,6 +155,107 @@ static void sym_reset_kernel(void) {
     shared_bytes_used = 0;
     smem_pool_name[0] = 0;
     smem_pool_size    = 0;
+}
+
+/* =============================================================== *
+ *  § 4  Emit dispatch: swizzle, ExprPrim, StmtPrim
+ * =============================================================== */
+
+static int log2i(int n) { int r = 0; while (n > 1) { n >>= 1; r++; } return r; }
+
+/* Single source of truth for swizzle address math.  Used by the PTX mma
+ * emitter (ldmatrix) and the user-level swz() expression primitive, so
+ * writer and reader always agree on the XOR formula. */
+void emit_swz_col(const Sym *s, const char *row, const char *col) {
+    if (!s || s->swizzle_bits <= 0) { emit("(%s)", col); return; }
+    int B     = s->swizzle_bits;
+    int shift = log2i(s->shape[1]) - B;
+    int mask  = (1 << B) - 1;
+    if (shift < 0) die("swizzle: %d bits too many for %d-col tile '%s'",
+                       B, s->shape[1], s->name);
+    emit("((%s) ^ (((%s) & %d) << %d))", col, row, mask, shift);
+}
+
+/* Dispatch ExprPrim table: name() → replacement string */
+int emit_primitive_expr(void) {
+    if (cur.kind != TK_ID || peek_kind() != '(') return 0;
+    for (const ExprPrim *p = BE->expr_prims; p->name; p++) {
+        if (!strcmp(p->name, cur.str)) {
+            advance(); expect('(', "("); expect(')', ")");
+            emit("%s", p->replacement);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* vec_store<N>(dst_ptr, offset_bytes, src_ptr)
+ * vec_load<N>(dst_ptr, src_ptr, offset_bytes)
+ *   GPU: float2/float4 pointer cast → compiler emits ld/st.global.v2/v4.
+ *   CPU: N scalar moves → -O3 autovectorises. */
+static void emit_vec_store_load(int is_store) {
+    advance();
+    if (cur.kind != '<') die("line %d: vec_%s: expected '<N>'", cur.line, is_store?"store":"load");
+    advance();
+    if (cur.kind != TK_INT) die("line %d: vec_%s: expected vector width", cur.line, is_store?"store":"load");
+    int N = (int)cur.ival;
+    if (N != 1 && N != 2 && N != 4)
+        die("line %d: vec_%s: N must be 1, 2, or 4", cur.line, is_store?"store":"load");
+    advance();
+    if (!consume_gt()) die("line %d: vec_%s: expected '>'", cur.line, is_store?"store":"load");
+
+    expect('(', "(");
+    char dst[512]; parse_expr_into(dst, sizeof(dst)); expect(',', ",");
+    char off[256]; parse_expr_into(off, sizeof(off)); expect(',', ",");
+    char src[512]; parse_expr_into(src, sizeof(src));
+    expect(')', ")"); expect(';', ";");
+
+    const char *vtype = N == 4 ? "float4" : N == 2 ? "float2" : "float";
+
+    out_indent();
+    if (BE->lane_expr) {
+        if (is_store) {
+            if (!strcmp(BE->id, "msl"))
+                emit("*((device %s*)((device char*)(%s) + (%s))) = *((%s*)(%s));\n",
+                     vtype, dst, off, vtype, src);
+            else
+                emit("*((%s*)((char*)(%s) + (%s))) = *(const %s*)(%s);\n",
+                     vtype, dst, off, vtype, src);
+        } else {
+            if (!strcmp(BE->id, "msl"))
+                emit("*((%s*)(%s)) = *((const device %s*)((const device char*)(%s) + (%s)));\n",
+                     vtype, dst, vtype, src, off);
+            else
+                emit("*((%s*)(%s)) = *(const %s*)((const char*)(%s) + (%s));\n",
+                     vtype, dst, vtype, src, off);
+        }
+    } else {
+        if (is_store) {
+            emit("{ const float *_vs = (const float*)(%s);\n", src);
+            out_indent(); emit("  float *_vd = (float*)((char*)(%s) + (%s));\n", dst, off);
+            for (int i = 0; i < N; i++) { out_indent(); emit("  _vd[%d] = _vs[%d];\n", i, i); }
+            out_indent(); emit("}\n");
+        } else {
+            emit("{ const float *_vs = (const float*)((const char*)(%s) + (%s));\n", src, off);
+            out_indent(); emit("  float *_vd = (float*)(%s);\n", dst);
+            for (int i = 0; i < N; i++) { out_indent(); emit("  _vd[%d] = _vs[%d];\n", i, i); }
+            out_indent(); emit("}\n");
+        }
+    }
+}
+
+/* Dispatch StmtPrim table; also handles vec_store<N>/vec_load<N>. */
+int emit_primitive_stmt(void) {
+    if (cur.kind != TK_ID) return 0;
+    if (peek_kind() == '<') {
+        if (!strcmp(cur.str, "vec_store")) { emit_vec_store_load(1); return 1; }
+        if (!strcmp(cur.str, "vec_load"))  { emit_vec_store_load(0); return 1; }
+    }
+    if (peek_kind() != '(') return 0;
+    for (const StmtPrim *p = BE->stmt_prims; p->name; p++) {
+        if (!strcmp(p->name, cur.str)) { p->fn(); return 1; }
+    }
+    return 0;
 }
 
 /* =============================================================== *
@@ -499,6 +644,8 @@ static void parse_tile_decl(int memspace) {
                 est = M * (N / 8); thresh = 16; unit = "YMM registers";
             } else if (!strcmp(BE->id, "arm")) {
                 est = M * (N / 4); thresh = 32; unit = "NEON registers";
+            } else if (!strcmp(BE->id, "hip")) {
+                est = (M / 32) * (N / 32) * 16; thresh = 128; unit = "VGPRs";
             }
             if (thresh > 0 && est > thresh)
                 fprintf(stderr, "btile: warning: reg tile '%s' [%d×%d] "
@@ -749,6 +896,7 @@ static const Backend *backends[] = {
     &backend_ptx,
     &backend_x86,
     &backend_arm,
+    &backend_hip,
     NULL
 };
 

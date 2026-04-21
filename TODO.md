@@ -24,13 +24,12 @@
 
 ## 长期
 
-- [ ] `backend_hip.c` (AMD CDNA)
-  mfma_32x32x8 f16/bf16 + LDS。HIP kernel 源码体量和 CUDA 接近，
-  预期 ~500 行。share `emit_swz_col` + 共享 element-wise 原语。
-- [ ] Persistent x86/ARM kernel 模板
-  当前 `int gx, gy, gz, tid, nthr` 模型 OK 但 cache-aware block
-  ordering 没做（naïve `_i = tid; _i < g; _i += nthr`）。对 GEMM，Z-
-  order 或 block-cyclic 能提升 L2 命中 20%+。
+- [x] `backend_hip.c` (AMD CDNA)
+  → mfma_f32_32x32x8f16 / bf16，64-lane wavefront，64KB LDS。
+  A/B 在 mma() 内从 LDS inline 加载；pool 含 __shfl_xor 规约。~290 行。
+- [x] Persistent x86/ARM kernel 模板（4×4 super-block 排序）
+  → kernel_sig 改为 super-block loop：每线程以 super-block 为粒度领取任务，
+  4×4 tile 组内共享 A/B 子矩阵，L2 重用显著改善。kernel_epilogue 关闭对应括号。
 
 ---
 

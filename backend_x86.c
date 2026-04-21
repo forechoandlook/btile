@@ -77,15 +77,26 @@ static void x86_kernel_sig(const char *name, const ParamInfo *p, int npar) {
     emit("    int gx, int gy, int gz,\n");
     emit("    int tid, int nthr)\n");
     emit("{\n");
-    emit("    for (int _i = tid; _i < gx * gy * gz; _i += nthr) {\n");
-    emit("        int _bx = _i %% gx;\n");
-    emit("        int _by = (_i / gx) %% gy;\n");
-    emit("        int _bz = _i / (gx * gy);\n");
+    /* 4×4 super-block ordering: each thread owns SB_N consecutive super-blocks
+     * (stride nthr), processing 4×4 tiles within each super-block before
+     * moving on.  Tiles in a super-block share A rows and B columns → better
+     * L2 reuse than naïve linear tile ordering. */
+    emit("    int _sbx = (gx + 3) / 4, _sby = (gy + 3) / 4;\n");
+    emit("    int _nsb = _sbx * _sby;\n");
+    emit("    for (int _i = tid; _i < _nsb * gz; _i += nthr) {\n");
+    emit("        int _bz = _i / _nsb;\n");
+    emit("        int _sb = _i %% _nsb;\n");
+    emit("        int _sbxi = _sb %% _sbx, _sbyi = _sb / _sbx;\n");
+    emit("        for (int _dy = 0; _dy < 4; _dy++)\n");
+    emit("        for (int _dx = 0; _dx < 4; _dx++) {\n");
+    emit("            int _bx = _sbxi * 4 + _dx, _by = _sbyi * 4 + _dy;\n");
+    emit("            if (_bx >= gx || _by >= gy) continue;\n");
 }
 
 static void x86_kernel_epilogue(void) {
-    emit("    }\n");   /* close for loop */
-    emit("}\n");       /* close function  */
+    emit("        }\n");   /* close _dx/_dy loops */
+    emit("    }\n");       /* close _i loop */
+    emit("}\n");           /* close function */
 }
 
 static void x86_smem_pool_decl(const char *name, int bytes) {

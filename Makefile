@@ -1,7 +1,7 @@
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -Wno-unused-parameter
 
-BTILE_SRCS := btile.c btile_lex.c btile_emit.c backend_msl.c backend_ptx.c backend_x86.c backend_arm.c
+BTILE_SRCS := btile.c btile_lex.c btile_emit.c backend_msl.c backend_ptx.c backend_x86.c backend_arm.c backend_hip.c
 
 MSL_EXAMPLES := examples/gemm.btile examples/gemm_f16.btile examples/gemm_bf16.btile \
                 examples/gemm_big.btile examples/w4a16_gemm.btile examples/flash_attn.btile

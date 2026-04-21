@@ -1,19 +1,22 @@
 # btile — Bellard-style Tile DSL
-使用中文回答. 单文件 C 编译器. `cc -O2 *.c -o btile`，无依赖.
+使用中文回答. `cc -O2 *.c -o btile`，无依赖.
 ## 架构
 **parse → emit**，没有 IR，没有 AST，没有 pass。看到 token，吐目标文本。
 ```
-btile.c         共享前端 + 共享原语 (lexer / parser / 符号表 / swizzle helper /
-                gather·scatter·transpose·dequant·dequant4·conv_mma 发射器)
+btile.c         共享前端：parser / 符号表 / 类型系统 / driver
+btile_lex.c     输出缓冲（emit/out_buf/out_init）+ 词法器
+btile_emit.c    后端 vtable 工具 + 共享 element-wise emitter
+                (swizzle helper / gather·scatter·transpose·dequant·dequant4·conv_mma)
 backend_msl.c   Metal 后端 (~390 行)
 backend_ptx.c   CUDA/PTX 后端 (~560 行)
-backend_x86.c   x86 AVX2 后端 (~360 行)
-backend_arm.c   ARM NEON 后端 (~330 行)
+backend_x86.c   x86 AVX2 后端 (~370 行)
+backend_arm.c   ARM NEON 后端 (~340 行)
+backend_hip.c   AMD CDNA HIP 后端 (~290 行)
 ```
-逐元素原语（gather/scatter/transpose/dequant/dequant4/conv_mma）只在 `btile.c`
-写一份实现，四个后端的 `StmtPrim` 表直接引用它们——通过 `Backend.lane_expr` /
+逐元素原语（gather/scatter/transpose/dequant/dequant4/conv_mma）只在 `btile_emit.c`
+写一份实现，五个后端的 `StmtPrim` 表直接引用它们——通过 `Backend.lane_expr` /
 `Backend.simd_w` 选择 GPU lane-stride 或 CPU 密集循环。新增这类原语就加一份
-`emit_xxx()` 到 btile.c + 每个后端 stmt_prims 表加一行。
+`emit_xxx()` 到 btile_emit.c + 每个后端 stmt_prims 表加一行。
 ## 代码风格：Bellard 立场
 **数据表 = 架构，C 代码 = 分派器。**
 新增功能时的优先顺序：
@@ -42,7 +45,7 @@ const Backend backend_msl = { ... vtable ... lane_expr=..., simd_w=... }
 **加 dtype**：往 `msl_simd_mats[]` 加一行，往 `msl_mma_rules[]` 加一行，结束。
 **加硬件原语**（mma/barrier/load/store 这类非 element-wise 的）：加 emitter
 函数 + 往 `msl_stmt_prims[]` 加一行。
-**加 element-wise 原语**（逐元素那种）：加到 `btile.c` 的共享 emitter 区、每个
+**加 element-wise 原语**（逐元素那种）：加到 `btile_emit.c` 的共享 emitter 区、每个
 后端 `stmt_prims[]` 加一行引用；**不要**在某个后端里单独写。
 **加函数重写**：往 `msl_func_prims[]` 加一行，结束。
 **不改 parser**（除非加语法级新构造）。
@@ -130,8 +133,9 @@ typedef struct {
 详见 `docs/metal.md`、`docs/cuda.md`、`docs/x86.md`、`docs/arm.md`。
 **Metal**：mma 维度 8 的倍数，simdgroup_matrix 8×8，32KB smem。原语：mma / barrier / fence / store / load / reduce_block / pool / gather / scatter / transpose / dequant / dequant4 / conv_mma。
 **CUDA**：mma 维度 16 的倍数，mma.sync.aligned.m16n8k16 + ldmatrix，48KB smem。B 用 `ldmatrix.x4.trans` 单次加载（每 k-iter 从 2 条 x2.trans 降到 1 条 x4.trans）；`store/load` 打包成 `float2` → `st.global.v2`/`ld.global.v2`。原语：同上 + async_copy / async_commit / async_wait(N) / conv_mma。
-**x86**：AVX2 f32，reg tile N 须为 8 的倍数，tid/nthr 线程模型。micro-kernel 是 outer-product 形（B 向量在 `ki` 外层 hoist，每 ki 加载一次、被全部 mi 行复用）。原语：mma / fence / store / load / pool / gather / scatter / transpose / dequant / dequant4 / conv_mma。
-**ARM**：NEON f32，reg tile N 须为 4 的倍数，tid/nthr 线程模型，ARMv8.1+ 水平规约。同 x86 outer-product micro-kernel。原语：同 x86。
+**x86**：AVX2 f32，reg tile N 须为 8 的倍数，tid/nthr 线程模型，4×4 super-block tile 排序（L2 重用）。micro-kernel outer-product 形。原语：mma / fence / store / load / pool / gather / scatter / transpose / dequant / dequant4 / conv_mma。
+**ARM**：NEON f32，reg tile N 须为 4 的倍数，tid/nthr 线程模型，ARMv8.1+ 水平规约，同 x86 super-block 排序。原语：同 x86。
+**AMD CDNA**（HIP）：mfma_f32_32x32x8f16 / mfma_f32_32x32x8bf16，64-lane wavefront，64KB LDS。acc tile 维度须为 32 倍数，K 须为 8 倍数；A/B 在 mma() 内部从 LDS inline 加载（无 ldmatrix 等价物）。原语：mma / barrier / fence / store / load / pool / gather / scatter / transpose / dequant / dequant4 / conv_mma。
 ---
 ## 示例参考
 | 文件 | 后端 | 说明 |
@@ -148,9 +152,11 @@ typedef struct {
 | `examples/gemm_pingpong_ptx.btile` | PTX | ping-pong 双缓冲 GEMM，async_copy 重叠 |
 | `examples/gemm_x86.btile` | x86 | AVX2 f32 GEMM，tid/nthr 线程模型 |
 | `examples/gemm_arm.btile` | ARM | NEON f32 GEMM，tid/nthr 线程模型 |
+| `examples/gemm_hip.btile` | HIP | AMD CDNA f16 GEMM，mfma_32x32x8 |
 ---
 ## 加新后端
 1. 新建 `backend_xxx.c`，include `btile.h`
+   参考 `backend_hip.c`（GPU）或 `backend_x86.c`（CPU）
 2. 实现 vtable 中所有函数指针（含 `smem_pool_decl`、`kernel_sig`、`kernel_epilogue`）
 3. 填 `lane_expr` + `simd_w`（GPU 后端给 lane 表达式 + 32；CPU 后端 `NULL` + 1，共享 element-wise 发射器会自动走密集循环让 `-O3` 自动向量化）
 4. `const Backend backend_xxx = { ... };`

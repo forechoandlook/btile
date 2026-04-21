@@ -1,0 +1,40 @@
+// gemm_hip.btile — f16 GEMM for AMD CDNA2 (gfx90a)
+// Block tile: 64×64, K-tile: 32.
+// Launch: grid(N/64, M/64), block(256) — 4 wavefronts of 64 per CTA.
+//   ./btile -b hip examples/gemm_hip.btile -o examples/gemm_hip.hip
+//   hipcc -O3 --offload-arch=gfx90a examples/gemm_hip.hip -o gemm_hip
+
+__kernel void gemm(
+    global f16 *A,      // [M][K]  row-major
+    global f16 *B,      // [K][N]  row-major
+    global f32 *C,      // [M][N]  row-major (accumulate into f32)
+    i32 M, i32 N, i32 K, i32 lda, i32 ldb, i32 ldc)
+{
+    i32 bm = block_y() * 64;
+    i32 bn = block_x() * 64;
+    i32 tx = thread_x();
+
+    shared smem[16384];                         // 16 KB LDS
+    shared tile<f16, 64, 32> sA at 0;          // [64][32] f16 = 4 KB
+    shared tile<f16, 32, 64> sB at 8192;       // [32][64] f16 = 4 KB
+
+    reg tile<f32, 64, 64> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 32) {
+        // Load sA: 64 rows × 32 cols, 128 threads × lane-stride 64
+        for (i32 e = tx; e < 2048; e = e + 256) {
+            i32 r = e / 32, c = e % 32;
+            sA[r][c] = A[(bm + r) * lda + (k + c)];
+        }
+        // Load sB: 32 rows × 64 cols
+        for (i32 e = tx; e < 2048; e = e + 256) {
+            i32 r = e / 64, c = e % 64;
+            sB[r][c] = B[(k + r) * ldb + (bn + c)];
+        }
+        barrier();
+        mma(acc, sA, sB);
+        barrier();
+    }
+
+    store(C + bm * ldc + bn, ldc, acc);
+}

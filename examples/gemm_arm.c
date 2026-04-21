@@ -12,10 +12,16 @@ void gemm(
     int gx, int gy, int gz,
     int tid, int nthr)
 {
-    for (int _i = tid; _i < gx * gy * gz; _i += nthr) {
-        int _bx = _i % gx;
-        int _by = (_i / gx) % gy;
-        int _bz = _i / (gx * gy);
+    int _sbx = (gx + 3) / 4, _sby = (gy + 3) / 4;
+    int _nsb = _sbx * _sby;
+    for (int _i = tid; _i < _nsb * gz; _i += nthr) {
+        int _bz = _i / _nsb;
+        int _sb = _i % _nsb;
+        int _sbxi = _sb % _sbx, _sbyi = _sb / _sbx;
+        for (int _dy = 0; _dy < 4; _dy++)
+        for (int _dx = 0; _dx < 4; _dx++) {
+            int _bx = _sbxi * 4 + _dx, _by = _sbyi * 4 + _dy;
+            if (_bx >= gx || _by >= gy) continue;
     int32_t bm = _by * 8;
     int32_t bn = _bx * 64;
     __attribute__((aligned(16))) float sA[8][16];
@@ -39,6 +45,7 @@ void gemm(
     }
     for (int __mi = 0; __mi < 8; __mi++) for (int __ni = 0; __ni < 16; __ni++)
         vst1q_f32((C + bm * N + bn) + __mi*(N) + __ni*4, acc[__mi][__ni]);
+        }
     }
 }
 
