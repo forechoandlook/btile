@@ -90,6 +90,24 @@ benchmark/gemm_ptx_bin: benchmark/gemm_ptx_driver.cu benchmark/gemm_ptx_kernel.c
 bench-ptx: benchmark/gemm_ptx_bin
 	./benchmark/gemm_ptx_bin 4096 4096 4096 10
 
+# Best PTX kernel: 128×64 block, 8-warp, K=64 double buffer + swizzle=2.
+# Uses reusable bench harness (benchmark/bench_ptx.cu) instead of per-kernel driver.
+benchmark/gemm_128x64_8w_db_ptx_kernel.cu: benchmark/gemm_128x64_8w_db_ptx.btile btile
+	./btile -b ptx $< -o $@
+
+benchmark/bench_128x64: benchmark/bench_ptx.cu benchmark/gemm_128x64_8w_db_ptx_kernel.cu
+	nvcc -arch=$(SM) -O3 --use_fast_math $^ -lcublas -o $@
+
+bench-ptx-best: benchmark/bench_128x64
+	./benchmark/bench_128x64 --bm 128 --bn 64 --block 256 --smem 49152 --kc 128
+
+# ── Regression tests ────────────────────────────────────────────────────────
+test: btile
+	./tests/run.sh
+
+test-update: btile
+	./tests/run.sh update
+
 # Quick profiling with Nsight Compute (one rep, no warm-up noise):
 #   ncu --metrics sm__throughput.avg.pct_of_peak_sustained_elapsed,\
 #         l1tex__t_bytes_pipe_lsu_mem_global_op_ld.sum,\
