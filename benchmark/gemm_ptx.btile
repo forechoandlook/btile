@@ -14,18 +14,18 @@ __kernel void gemm(
     global f32 *C,    /* [M][N] row-major f32 accumulator */
     i32 M, i32 N, i32 K)
 {
-    i32 bm = block_y() * 64;
+    i32 bm = block_y() * 32;
     i32 bn = block_x() * 64;
     i32 tx = thread_x();
 
     shared smem[32768];
-    shared tile<f16, 64, 32> sA at 0;
-    shared tile<f16, 32, 64> sB at 8192;
+    shared tile<f16, 32, 32> sA at 0;     /* 32×32 f16 = 2048B */
+    shared tile<f16, 32, 64> sB at 4096;  /* 32×64 f16 = 4096B */
 
-    reg tile<f32, 32, 32> acc = 0;
+    reg tile<f32, 32, 64> acc = 0;
 
     for (i32 k = 0; k < K; k = k + 32) {
-        for (i32 e = tx; e < 2048; e = e + 128) {
+        for (i32 e = tx; e < 1024; e = e + 128) {
             i32 r = e / 32, c = e % 32;
             sA[r][c] = A[(bm + r) * K + k + c];
         }

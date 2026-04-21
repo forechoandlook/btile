@@ -17,10 +17,8 @@
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
 
-/* Generated kernel — btile emits a plain C-style extern "C" function. */
-extern "C" void gemm(__half *A, __half *B, float *C,
-                     int M, int N, int K,
-                     dim3 grid, dim3 block);
+/* Generated kernel — btile PTX backend emits __global__ functions. */
+__global__ void gemm(__half *A, __half *B, float *C, int M, int N, int K);
 
 #define CUDA_CHECK(e) do { \
     cudaError_t _e = (e); \
@@ -79,30 +77,21 @@ int main(int argc, char **argv) {
     CUDA_CHECK(cudaMemset(csC, 0, (size_t)Mc * Nc * sizeof(float)));
     CUDA_CHECK(cudaMemset(csR, 0, (size_t)Mc * Nc * sizeof(float)));
 
-    /* btile kernel: grid=(Nc/64, Mc/64, 1), block=(128,1,1) */
-    dim3 cg(Nc/64, Mc/64, 1), cb(128, 1, 1);
-    gemm(csA, csB, csC, Mc, Nc, Kc, cg, cb);
+    /* btile kernel: BM=32 BN=64, 4 warps (128 threads) */
+    dim3 cg(Nc/64, Mc/32, 1), cb(128, 1, 1);
+    gemm<<<cg, cb>>>(csA, csB, csC, Mc, Nc, Kc);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    /* cuBLAS reference on same data */
-    cublasHandle_t handle; CUBLAS_CHECK(cublasCreate(&handle));
-    float alpha = 1.0f, beta = 0.0f;
-    CUBLAS_CHECK(cublasGemmEx(handle,
-        CUBLAS_OP_N, CUBLAS_OP_N,
-        Nc, Mc, Kc,
-        &alpha,
-        csB, CUDA_R_16F, Nc,
-        csA, CUDA_R_16F, Kc,
-        &beta,
-        csR, CUDA_R_32F, Nc,
-        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    float *hC  = (float*)malloc(szC * sizeof(float));
-    float *hCr = (float*)malloc((size_t)Mc * Nc * sizeof(float));
-    float *hCc = (float*)malloc((size_t)Mc * Nc * sizeof(float));
+    /* CPU reference */
+    float *hCc = (float*)calloc((size_t)Mc * Nc, sizeof(float));
+    float *hCr = (float*)calloc((size_t)Mc * Nc, sizeof(float));
+    for (int m = 0; m < Mc; m++)
+        for (int k = 0; k < Kc; k++) {
+            float a = __half2float(hA[m * Kc + k]);
+            for (int n = 0; n < Nc; n++)
+                hCr[m * Nc + n] += a * __half2float(hB[k * Nc + n]);
+        }
     CUDA_CHECK(cudaMemcpy(hCc, csC, (size_t)Mc * Nc * sizeof(float), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(hCr, csR, (size_t)Mc * Nc * sizeof(float), cudaMemcpyDeviceToHost));
     float maxerr = 0.0f;
     for (int i = 0; i < Mc * Nc; i++) {
         float e = fabsf(hCc[i] - hCr[i]);
@@ -113,22 +102,25 @@ int main(int argc, char **argv) {
     cudaFree(csA); cudaFree(csB); cudaFree(csC); cudaFree(csR);
     free(hCc); free(hCr);
 
-    /* --- Benchmark: btile kernel --- */
-    dim3 grid(N/64, M/64, 1), block(128, 1, 1);
+    cublasHandle_t handle; CUBLAS_CHECK(cublasCreate(&handle));
+
+    float alpha = 1.0f, beta = 0.0f;
+    /* --- Benchmark: btile kernel — BM=32 BN=64 --- */
+    dim3 grid(N/64, M/32, 1), block(128, 1, 1);
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
     CUDA_CHECK(cudaEventCreate(&ev1));
 
     /* Warm-up */
     CUDA_CHECK(cudaMemset(dC, 0, szC * sizeof(float)));
-    gemm(dA, dB, dC, M, N, K, grid, block);
+    gemm<<<grid, block>>>(dA, dB, dC, M, N, K);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     double best_ms = 1e9;
     for (int r = 0; r < nrep; r++) {
         CUDA_CHECK(cudaMemset(dC, 0, szC * sizeof(float)));
         CUDA_CHECK(cudaEventRecord(ev0));
-        gemm(dA, dB, dC, M, N, K, grid, block);
+        gemm<<<grid, block>>>(dA, dB, dC, M, N, K);
         CUDA_CHECK(cudaEventRecord(ev1));
         CUDA_CHECK(cudaEventSynchronize(ev1));
         double ms = gpu_ms(ev0, ev1);
@@ -166,6 +158,6 @@ int main(int argc, char **argv) {
 
     cublasDestroy(handle);
     cudaFree(dA); cudaFree(dB); cudaFree(dC); cudaFree(dCref);
-    free(hA); free(hB); free(hC);
+    free(hA); free(hB);
     return 0;
 }

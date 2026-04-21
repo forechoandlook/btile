@@ -192,17 +192,24 @@ static void ptx_emit_mma(void) {
     indent_lvl++;
 
     /* --- Load A (16×16 f16) with ldmatrix.x4 ---
-     * Lane mapping: lane l provides row = ki*16 + (l%8) + (l/16)*8,
-     * col base    = ki*16 + ((l/8)%2)*8.  Covers the four 8×8 quadrants. */
+     * ldmatrix.sync.aligned.m8n8.x4 lane mapping (PTX ISA):
+     *   32 lanes → 4 m8n8 matrices.  Lane group g=l/8 provides matrix g.
+     *   Within group: lane l contributes row l%8 of its matrix.
+     *   Matrix layout for A[mi*16..mi*16+15][ki*16..ki*16+15]:
+     *     mat0 = A[mi*16+0..7][ki*16+0..7]  lanes 0..7   → row=l%8, col=ki*16+0
+     *     mat1 = A[mi*16+0..7][ki*16+8..15] lanes 8..15  → row=l%8, col=ki*16+8
+     *     mat2 = A[mi*16+8..15][ki*16+0..7] lanes 16..23 → row=l%8+8,col=ki*16+0
+     *     mat3 = A[mi*16+8..15][ki*16+8..15]lanes 24..31 → row=l%8+8,col=ki*16+8
+     *   So: _ar = mi*16 + l%8 + (l/16)*8,  col = ki*16 + ((l/8)%2)*8           */
     out_indent();
     emit("{\n"); indent_lvl++;
     out_indent();
     emit("unsigned _sa;\n");
     out_indent();
-    emit("int _ar = __mi*16 + _lane%%8 + (_lane/16)*8;\n");
+    emit("int _ar = __mi*16 + _lane%%8 + ((_lane/8)%%2)*8;\n");
     out_indent();
     emit("const %s *_aptr = &%s[_ar][", dtype_cuda(sa->dtype), a_n);
-    emit_swz_col(sa, "_ar", "(__ki*16 + (_lane/8)%2*8)");
+    emit_swz_col(sa, "_ar", "(__ki*16 + (_lane/16)*8)");
     emit("];\n");
     out_indent();
     emit("asm(\"{ .reg .u64 t; cvta.to.shared.u64 t,%%1;"
@@ -324,18 +331,18 @@ static void ptx_emit_mma_from_reg(void) {
     /* D-format → A-format: interleave rows/cols per-lane */
     out_indent();
     emit("_a[0] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][0]))"
-         " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][2])) << 16);\n",
+         " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][1])) << 16);\n",
          a_n, a_n);
     out_indent();
-    emit("_a[1] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][1]))"
+    emit("_a[1] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][2]))"
          " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][3])) << 16);\n",
          a_n, a_n);
     out_indent();
     emit("_a[2] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][0]))"
-         " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][2])) << 16);\n",
+         " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][1])) << 16);\n",
          a_n, a_n);
     out_indent();
-    emit("_a[3] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][1]))"
+    emit("_a[3] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][2]))"
          " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][3])) << 16);\n",
          a_n, a_n);
 
@@ -381,8 +388,8 @@ static void ptx_emit_mma_from_reg(void) {
 /* Scatter accumulator regs to pointer (device or shared memory).
  * Lane t holds acc[mi][ni][nh][0..3] at matrix positions:
  *   [0]: D[mi*16 + t/4    ][ni*16 + nh*8 + (t%4)*2  ]
- *   [1]: D[mi*16 + t/4 + 8][ni*16 + nh*8 + (t%4)*2  ]
- *   [2]: D[mi*16 + t/4    ][ni*16 + nh*8 + (t%4)*2+1]
+ *   [1]: D[mi*16 + t/4    ][ni*16 + nh*8 + (t%4)*2+1]
+ *   [2]: D[mi*16 + t/4 + 8][ni*16 + nh*8 + (t%4)*2  ]
  *   [3]: D[mi*16 + t/4 + 8][ni*16 + nh*8 + (t%4)*2+1]  */
 static void ptx_emit_store(void) {
     advance();
@@ -417,11 +424,11 @@ static void ptx_emit_store(void) {
      * Falls back to 2×scalar if alignment prohibits; nvcc decides. */
     out_indent();
     emit("*(float2*)(&_base[ _r      * _stride + _c]) ="
-         " make_float2(%s[__mi][__ni][__nh][0], %s[__mi][__ni][__nh][2]);\n",
+         " make_float2(%s[__mi][__ni][__nh][0], %s[__mi][__ni][__nh][1]);\n",
          tname, tname);
     out_indent();
     emit("*(float2*)(&_base[(_r + 8) * _stride + _c]) ="
-         " make_float2(%s[__mi][__ni][__nh][1], %s[__mi][__ni][__nh][3]);\n",
+         " make_float2(%s[__mi][__ni][__nh][2], %s[__mi][__ni][__nh][3]);\n",
          tname, tname);
     indent_lvl--; out_indent(); emit("}\n");
     indent_lvl--; out_indent(); emit("}\n");
@@ -461,8 +468,8 @@ static void ptx_emit_load(void) {
     out_indent();
     emit("float2 _v1 = *(const float2*)(&_base[(_r + 8) * _stride + _c]);\n");
     out_indent(); emit("%s[__mi][__ni][__nh][0] = _v0.x;\n", tname);
-    out_indent(); emit("%s[__mi][__ni][__nh][1] = _v1.x;\n", tname);
-    out_indent(); emit("%s[__mi][__ni][__nh][2] = _v0.y;\n", tname);
+    out_indent(); emit("%s[__mi][__ni][__nh][1] = _v0.y;\n", tname);
+    out_indent(); emit("%s[__mi][__ni][__nh][2] = _v1.x;\n", tname);
     out_indent(); emit("%s[__mi][__ni][__nh][3] = _v1.y;\n", tname);
     indent_lvl--; out_indent(); emit("}\n");
     indent_lvl--; out_indent(); emit("}\n");
