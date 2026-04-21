@@ -1,52 +1,75 @@
-## 近期
-- [x] 拆解 btile.c 并看是否有代码简化的可能
-  → FuncPrim 集中表即是主要简化；btile.c 结构（§0-§6）合理，无需拆分。
-- [x] `design.md` 与现状对齐
-  → 顶部加注说明"本文是初始草稿，当前语法以 CLAUDE.md 为准"。
-- [x] OUTCAP 动态化
-  → 改为 malloc(64KB) + realloc（2× growth factor）。已删除 4MB 栈数组。
-- [x] `block_x/y/z` 惯例文档化
-  → 创建 `docs/conventions.md`，固定 grid.x↔N（列方向）。
+# btile TODO
 
-## 中期
+## P0 — 正确性 bug
 
-- [x] FuncPrim 跨后端集中表
-  → `btile_func_prims_msl[]` / `btile_func_prims_ptx[]` 集中定义在
-  `btile.c`，在 `btile.h` 声明。两后端删除各自定义，改为引用。
-- [x] `vec_load<N>` / `vec_store<N>` 原语
-  → 共享 emitter `emit_vec_store_load()` 在 btile.c。语法 `vec_store<4>(dst, off, src)`。
-  GPU：float4 指针转型（编译器自动 v4 指令）；CPU：N 次标量移动。
-- [x] reg-pressure 警告
-  → reg tile 声明时输出警告到 stderr。PTX 255 regs / x86 16 YMM / ARM 32 NEON / MSL 128。
-- [x] Flash Attention P-in-register 路径
-  → PTX 后端新增 `mma_from_reg(acc, reg_a, smem_b)`。D-format f32 →
-  A-format f16 直接在寄存器打包（D→A 映射公式见注释）。Metal 不支持。
+- [ ] Metal mma 循环顺序：`backend_msl.c:181` `mi×ni×ki` → `ki×mi×ni`，A fragment 提到 ni 外面
+- [ ] ARM reg tile spill warning：`backend_arm.c:arm_tile_reg_decl` 中 `R × nV > 28` 时 warn
+- [ ] `arm_emit_mma` 接入 MmaRule 表：加 `find_mma_rule()` 调用，让 `mma_fn` 字段有意义
 
-## 长期
+## P1 — Benchmark 基础设施
 
-- [x] `backend_hip.c` (AMD CDNA)
-  → mfma_f32_32x32x8f16 / bf16，64-lane wavefront，64KB LDS。
-  A/B 在 mma() 内从 LDS inline 加载；pool 含 __shfl_xor 规约。~290 行。
-- [x] Persistent x86/ARM kernel 模板（4×4 super-block 排序）
-  → kernel_sig 改为 super-block loop：每线程以 super-block 为粒度领取任务，
-  4×4 tile 组内共享 A/B 子矩阵，L2 重用显著改善。kernel_epilogue 关闭对应括号。
+每个 backend 写标准 GEMM driver（编译生成代码 → 跑 → 打印 GFLOPS），对比参考实现：
+
+- [ ] ARM → BLIS / Accelerate
+- [ ] Metal → MPS (MPSMatrixMultiplication)
+- [ ] PTX → cuBLAS
+- [ ] x86 → OpenBLAS / MKL
+- [ ] HIP → rocBLAS
+
+## P2 — ARM backend
+
+### 缺失指令
+
+- [ ] f16 reg tile：`float16x8_t` + `vfmaq_f16`（M1+，ARMv8.2-FP16）
+- [ ] f16×f16→f32 mixed-precision mma：`vfmlalq_lo/hi_f32`（M1+，ARMv8.2-FHM）
+- [ ] int8 SDOT：`vdotq_s32`，dequant 热路径改用此指令（M1+，ARMv8.2-DotProd）
+- [ ] int8 SMMLA：`vsmmla`，比 SDOT 更高效（M1+，ARMv8-I8MM）
+- [ ] bf16 BFMMLA：`vbfmmlaq_f32`（M2+，ARMv8.6）
+- [ ] transpose 加速：`vtrn1q_f32` / `vzip1q_f32` 替代标量循环（AArch64 baseline）
+- [ ] prefetch 原语：`__builtin_prefetch`
+
+### 结构性问题
+
+- [ ] `arm_emit_mma` 加 dtype dispatch（f32 / f16 / int8 走不同 intrinsic 路径）
+- [ ] 考虑换 BLIS GEBP 微内核结构（4 A 寄存器 + 12 C 寄存器），彻底解决大 tile spill
+- [ ] pipeline 数组支持（目前直接 die）
+
+## P3 — Metal backend
+
+- [ ] `async_copy` 原语：Metal 3+ threadgroup async load，实现 compute/memory 重叠
+- [ ] `shared_bytes_limit` 可配置：目前写死 32KB，M3 可到 64KB
+- [ ] `simdgroup_load` transpose 参数：B tile 用 `transpose_matrix=true`，省一次显式 transpose
+- [ ] 软件流水线（依赖 async_copy）
+
+## P4 — x86 backend
+
+ARM 做完后对照移植：
+
+- [ ] register spill warning：`R × nV > 14`（AVX2 有 16 个 ymm，留 2 个给临时）
+- [ ] f16 支持：`_mm256_cvtph_ps` / `_mm256_fmadd_ps`，或 AVX-512 FP16
+- [ ] int8 VNNI：`_mm256_dpbusds_epi32`（AVXVNNI / AVX-512 VNNI）
+- [ ] AVX-512 支持：zmm 寄存器，SIMD width 16
+- [ ] prefetch：`_mm_prefetch`
+
+## P5 — HIP backend
+
+- [ ] `async_copy` / `async_commit` / `async_wait`
+- [ ] bf16 mma rule：`mfma_f32_32x32x4bf16`
+- [ ] int8 mma rule：`mfma_i32_32x32x8i8`
+- [ ] `reduce_block` 原语（目前只有 MSL / PTX 有）
+
+## P6 — 文档
+
+- [ ] `docs/performance_contract.md`：每个原语在每个后端的实现机制、维度约束、寄存器限制、预期吞吐
+- [ ] `docs/tile_sizing_guide.md`：各后端安全 tile 大小上限与计算公式
+- [ ] 各 `docs/*.md` 补充"即将支持 / 不支持"列
 
 ---
 
-## 另立项目
+## 执行顺序
 
-### `btile-h100` — Hopper 专用
-- 不扩展本 repo，共享 `btile.h` 的 lexer/symtab via `#include`
-- 新原语：`tma_load / tma_store / mbarrier_init / expect / arrive / wait
-  / wgmma / wgmma_fence / wgmma_commit / wgmma_wait`
-- 新 Sym kind：`SYM_MBARRIER` / `SYM_TMA_DESC`
-- 新 memspace：`MS_TMEM`（Tensor Memory Accumulator, SM100 Blackwell）
-- Host runtime C 库（~300 行）构造 `CUtensorMap`，launch helper
-- 明确放弃：phase tracking / persistent scheduler / cluster / FP8
-  scale-fusion / CUDA Graph 集成
-- 目标：~70% CUTLASS 性能，~2500 行代码，单人可维护
-- 见顶部"Bellard 式 Hopper"立场章节
+```
+P0（bug）→ P1（benchmark）→ P2 / P3 并行 → P4 / P5 → P6
+```
 
-### `btile-blackwell` — SM100（更远未来）
-- wgmma 升级成 `tcgen05.mma`，TMEM 专用
-- 先等 PTX 文档稳定 + 至少一代硬件普及再开工
+P1 的数字决定 P2 / P3 改哪里先改。

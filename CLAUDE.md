@@ -1,9 +1,11 @@
 # btile — Bellard-style Tile DSL
-使用中文回答. `cc -O2 *.c -o btile`，无依赖.
+## Agent
+从bellard视角,使用中文回答.
 ## 架构
+`cc -O2 *.c -o btile`，无依赖.
 **parse → emit**，没有 IR，没有 AST，没有 pass。看到 token，吐目标文本。
 ```
-btile.c         共享前端：parser / 符号表 / 类型系统 / driver
+btile.c         共享前端：parser / 符号表 / 类型系统 / driver (~1k行)
 btile_lex.c     输出缓冲（emit/out_buf/out_init）+ 词法器
 btile_emit.c    后端 vtable 工具 + 共享 element-wise emitter
                 (swizzle helper / gather·scatter·transpose·dequant·dequant4·conv_mma)
@@ -17,7 +19,7 @@ backend_hip.c   AMD CDNA HIP 后端 (~290 行)
 写一份实现，五个后端的 `StmtPrim` 表直接引用它们——通过 `Backend.lane_expr` /
 `Backend.simd_w` 选择 GPU lane-stride 或 CPU 密集循环。新增这类原语就加一份
 `emit_xxx()` 到 btile_emit.c + 每个后端 stmt_prims 表加一行。
-## 代码风格：Bellard 立场
+## 代码风格
 **数据表 = 架构，C 代码 = 分派器。**
 新增功能时的优先顺序：
 1. **加一行数据**（MmaRule、SimdMat、ExprPrim、StmtPrim、FuncPrim 表）
@@ -67,23 +69,8 @@ const Backend backend_msl = { ... vtable ... lane_expr=..., simd_w=... }
 - `load(reg_tile, &tg_tile[0][0], stride)` → threadgroup 共享内存读入 reg
 - `__inline` 辅助函数：在 kernel 外定义，内联展开
 ### 需要 emitter 的原语
-| 原语 | 后端 | 原因 |
-|------|------|------|
-| `mma(acc, A, B)` | 全部 | 查 MmaRule + 展开 fragment/FMA 循环 |
-| `store(ptr, stride, tile)` | 全部 | reg tile 格式不透明，目标形式差异大 |
-| `load(tile, ptr, stride)` | 全部 | 同上 |
-| `barrier()` / `fence()` | 全部 | 名字→指令替换（CPU 后端为空/sfence/dmb） |
-| `reduce_block(op, scratch, val, out)` | MSL/PTX | 多步 warp+shared+barrier，需查 scratch Sym 的 shape[0] |
-| `pool(op, axis, result, tile)` | 全部 | 查 tile shape，展开 lane-stride/向量 循环 + simd reduce |
-| `gather(tile, ptr, indices, stride)` | 全部 | 查 tile shape，展开索引行加载循环 |
-| `scatter(ptr, indices, stride, tile)` | 全部 | 查 tile shape，展开索引行写回循环 |
-| `async_copy(dst, src, N)` | PTX | cp.async.ca.shared.global |
-| `async_commit()` | PTX | cp.async.commit_group（关掉当前批次） |
-| `async_wait()` / `async_wait(N)` | PTX | wait_all / wait_group N（N 必须编译期常量） |
-| `transpose(dst, src)` | 全部 | dst[c][r]=src[r][c]；GPU lane-stride，CPU 嵌套循环；dst shape 须为 src 的转置 |
-| `dequant(dst_f32, src_i8, scale)` | 全部 | element-wise int8→f32；GPU lane-stride，CPU 嵌套循环 |
-| `dequant4(dst_f32, src_u8, scale)` | 全部 | 对称 **signed** int4（[-8,7]）→f32，dst cols = 2×src cols。非对称（unsigned+zero）请在 .btile 里手写，参考 `examples/w4a16_gemm.btile`。 |
-| `conv_mma(acc, in_patch, wt, stride_h, stride_w)` | 全部 | |
+mma,store,load,barrier,fence,reduce_block,pool,gather,scatter,async_copy,async_commit,async_wait,transpose,dequant,dequant4,conv_mma
+详细参考 docs/emitter.md
 ---
 ## 共享内存 pool 与 tile 复用
 ```btile
