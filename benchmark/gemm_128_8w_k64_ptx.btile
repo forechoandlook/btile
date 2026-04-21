@@ -1,0 +1,69 @@
+/* benchmark/gemm_128_8w_k64_ptx.btile — 128×128 block, 8 warps, K-tile=64, swizzle=2.
+ *
+ * K-tile=64 doubles arithmetic intensity: ~21.3 ops/byte (vs ~12.8 for K=32).
+ * At 7 TB/s L2: L2 ceiling = 21.3 × 7 ≈ 149 TFLOPS vs 90 TFLOPS before.
+ *
+ * smem (K=64, single buffer, swizzle=2):
+ *   sA[128][64] at 0      = 16384 B   swizzle=2: XOR=(row&3)<<4 (steps 0,16,32,48)
+ *   sB[ 64][128] at 16384 = 16384 B   swizzle=2: XOR=(row&3)<<5 (steps 0,32,64,96)
+ *   total: 32768 B = 32 KB → 1 block/SM (same occupancy as K=32 double-buf)
+ *
+ * Per-warp wA: tile<f16,16,64> at wm*2048 swizzle=2.
+ * Per-warp acc: reg tile<f32,16,128> (64 regs, same as 8-warp double-buf).
+ *
+ * async_copy: 1024 chunks/tile × 16B. 256 threads × 4 calls each.
+ *   sA: chunk c → row=c/8,  col=(c%8)*8
+ *   sB: chunk c → row=c/16, col=(c%16)*8
+ *
+ * Grid: (N/128, M/128, 1), block: (256, 1, 1). K % 64 == 0.
+ *
+ * Build:
+ *   ./btile -b ptx benchmark/gemm_128_8w_k64_ptx.btile -o benchmark/gemm_128_8w_k64_ptx_kernel.cu
+ *   nvcc -arch=sm_89 -O3 --use_fast_math \
+ *        benchmark/gemm_128_8w_k64_ptx_driver.cu benchmark/gemm_128_8w_k64_ptx_kernel.cu \
+ *        -lcublas -o benchmark/gemm_128_8w_k64_ptx_bin
+ */
+__kernel void gemm(
+    global f16 *A,
+    global f16 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 128;
+    i32 bn = block_x() * 128;
+    i32 tx = thread_x();
+    i32 wm = tx / 32;
+
+    shared smem[32768];
+    shared tile<f16, 128, 64> sA at 0      swizzle=2;
+    shared tile<f16,  64, 128> sB at 16384 swizzle=2;
+
+    /* per-warp A view: 16 rows × 64 K-cols */
+    shared tile<f16, 16, 64> wA at (wm * 2048) swizzle=2;
+
+    reg tile<f32, 16, 128> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 64) {
+        /* sA[128][64]: 1024 chunks×16B, 256 threads × 4 calls.
+         * chunk c → row=c/8, col=(c%8)*8 */
+        for (i32 j = 0; j < 4; j = j + 1) {
+            i32 ch = tx * 4 + j;
+            i32 r = ch / 8, c = (ch % 8) * 8;
+            async_copy(&sA[r][swz(sA, r, c)], A + (bm + r) * K + k + c, 16);
+        }
+        /* sB[64][128]: 1024 chunks×16B, 256 threads × 4 calls.
+         * chunk c → row=c/16, col=(c%16)*8 */
+        for (i32 j = 0; j < 4; j = j + 1) {
+            i32 ch = tx * 4 + j;
+            i32 r = ch / 16, c = (ch % 16) * 8;
+            async_copy(&sB[r][swz(sB, r, c)], B + (k + r) * N + bn + c, 16);
+        }
+        async_commit();
+        async_wait(0);
+        barrier();
+        mma(acc, wA, sB);
+        barrier();
+    }
+
+    store(C + (bm + wm * 16) * N + bn, N, acc);
+}

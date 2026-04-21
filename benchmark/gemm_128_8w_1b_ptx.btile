@@ -1,0 +1,51 @@
+/* benchmark/gemm_128_8w_1b_ptx.btile — 128×128 block, 8 warps, single buffer + swizzle.
+ *
+ * Single buffer (16 KB smem) allows 3 blocks/SM → 24 warps/SM → 6 warps/scheduler.
+ * Trades double-buffer pipeline for much higher SM occupancy.
+ *
+ * smem: sA[128][32] swizzle=2 at 0 = 8192 B
+ *       sB[32][128] swizzle=2 at 8192 = 8192 B    total: 16384 B
+ *
+ * Grid: (N/128, M/128), block: (256,1,1). K % 32 == 0.
+ *
+ * Build:
+ *   ./btile -b ptx benchmark/gemm_128_8w_1b_ptx.btile -o benchmark/gemm_128_8w_1b_ptx_kernel.cu
+ */
+__kernel void gemm(
+    global f16 *A,
+    global f16 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 128;
+    i32 bn = block_x() * 128;
+    i32 tx = thread_x();
+    i32 wm = tx / 32;
+
+    shared smem[16384];
+    shared tile<f16, 128, 32> sA at 0     swizzle=2;
+    shared tile<f16,  32, 128> sB at 8192 swizzle=2;
+    shared tile<f16,  16, 32> wA at (wm * 1024) swizzle=2;
+
+    reg tile<f32, 16, 128> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 32) {
+        for (i32 j = 0; j < 2; j = j + 1) {
+            i32 ch = tx * 2 + j;
+            i32 r = ch / 4, c = (ch % 4) * 8;
+            async_copy(&sA[r][swz(sA, r, c)], A + (bm + r) * K + k + c, 16);
+        }
+        for (i32 j = 0; j < 2; j = j + 1) {
+            i32 ch = tx * 2 + j;
+            i32 r = ch / 16, c = (ch % 16) * 8;
+            async_copy(&sB[r][swz(sB, r, c)], B + (k + r) * N + bn + c, 16);
+        }
+        async_commit();
+        async_wait(0);
+        barrier();
+        mma(acc, wA, sB);
+        barrier();
+    }
+
+    store(C + (bm + wm * 16) * N + bn, N, acc);
+}
