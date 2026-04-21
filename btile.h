@@ -79,7 +79,8 @@ typedef struct Sym {
     int  array_len;
     char layout[32];
     int  scope_depth;
-    int  smem_offset;    /* -1 = own array; >=0 = byte offset into smem pool */
+    int  smem_offset;    /* -1 = own array; >=0 = static byte offset; -2 = dynamic expr */
+    char smem_off_expr[128]; /* non-empty when smem_offset == -2 (dynamic at-offset) */
     int  swizzle_bits;   /* 0 = none; N: col ^= (row & ((1<<N)-1)) << (log2(cols)-N) */
 } Sym;
 

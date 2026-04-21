@@ -1,0 +1,57 @@
+/* benchmark/gemm_128_ptx.btile — 128×128 block tile, 4-warp M-partition.
+ *
+ * Each block handles a 128×128 output tile.  4 warps partition the 128 rows:
+ * warp wm owns output rows [wm*32, wm*32+32).  All warps share the same K-tile
+ * load into smem; each warp views only its 32-row slice of sA via dynamic 'at'.
+ *
+ * smem layout (K-tile=32):
+ *   sA [128][32] f16  =  8192 B  (offset 0)
+ *   sB  [32][128] f16  =  8192 B  (offset 8192)
+ *
+ * Arithmetic intensity:  2*128*128*32 / (8192+8192+65536) ≈ 12.8 ops/byte
+ * vs old 32×64 tile: 2*32*64*32 / (2048+4096+16384) ≈ 9 ops/byte  (+42%)
+ *
+ * Build:
+ *   ./btile -b ptx benchmark/gemm_128_ptx.btile -o benchmark/gemm_128_ptx_kernel.cu
+ *   nvcc -arch=sm_89 -O3 --use_fast_math \
+ *        benchmark/gemm_128_ptx_driver.cu benchmark/gemm_128_ptx_kernel.cu \
+ *        -lcublas -o benchmark/gemm_128_ptx_bin
+ */
+__kernel void gemm(
+    global f16 *A,    /* [M][K] row-major */
+    global f16 *B,    /* [K][N] row-major */
+    global f32 *C,    /* [M][N] row-major f32 accumulator */
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 128;
+    i32 bn = block_x() * 128;
+    i32 tx = thread_x();
+    i32 wm = tx / 32;   /* warp id 0-3 → row partition */
+
+    shared smem[32768];
+    shared tile<f16, 128, 32> sA at 0;     /* 128 rows × 32 K-cols, 8192 B */
+    shared tile<f16, 32, 128> sB at 8192;  /* 32 K-rows × 128 cols,  8192 B */
+
+    /* per-warp view of sA: rows [wm*32, wm*32+32) */
+    shared tile<f16, 32, 32> wA at (wm * 2048);
+
+    reg tile<f32, 32, 128> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 32) {
+        /* load sA[128][32]: 4096 elements, 128 threads → 32 each */
+        for (i32 e = tx; e < 4096; e = e + 128) {
+            i32 r = e / 32, c = e % 32;
+            sA[r][c] = A[(bm + r) * K + k + c];
+        }
+        /* load sB[32][128]: 4096 elements, 128 threads → 32 each */
+        for (i32 e = tx; e < 4096; e = e + 128) {
+            i32 r = e / 128, c = e % 128;
+            sB[r][c] = B[(k + r) * N + bn + c];
+        }
+        barrier();
+        mma(acc, wA, sB);
+        barrier();
+    }
+
+    store(C + (bm + wm * 32) * N + bn, N, acc);
+}

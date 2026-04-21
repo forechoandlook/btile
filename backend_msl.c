@@ -102,6 +102,14 @@ static void msl_tile_shared_decl(const Sym *s) {
              smem_pool_name, s->smem_offset);
         return;
     }
+    if (s->smem_offset == -2) {
+        emit("threadgroup %s (*%s)[%d] ="
+             " (threadgroup %s (*)[%d])((threadgroup char*)%s + (%s));\n",
+             dtype_msl(s->dtype), s->name, s->shape[1],
+             dtype_msl(s->dtype), s->shape[1],
+             smem_pool_name, s->smem_off_expr);
+        return;
+    }
     emit("threadgroup %s %s", dtype_msl(s->dtype), s->name);
     if (s->array_len) emit("[%d]", s->array_len);
     emit("[%d][%d];\n", s->shape[0], s->shape[1]);

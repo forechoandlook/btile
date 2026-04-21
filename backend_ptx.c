@@ -110,6 +110,13 @@ static void ptx_tile_shared_decl(const Sym *s) {
              smem_pool_name, s->smem_offset);
         return;
     }
+    if (s->smem_offset == -2) {
+        emit("%s (*%s)[%d] = (%s (*)[%d])((char*)%s + (%s));\n",
+             dtype_cuda(s->dtype), s->name, s->shape[1],
+             dtype_cuda(s->dtype), s->shape[1],
+             smem_pool_name, s->smem_off_expr);
+        return;
+    }
     emit("__shared__ alignas(16) %s %s", dtype_cuda(s->dtype), s->name);
     if (s->array_len) emit("[%d]", s->array_len);
     emit("[%d][%d];\n", s->shape[0], s->shape[1]);

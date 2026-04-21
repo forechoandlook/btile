@@ -588,8 +588,14 @@ static void parse_tile_decl(int memspace) {
     /* optional 'at <offset>' — place tile in smem pool */
     if (cur.kind == TK_ID && !strcmp(cur.str, "at")) {
         advance();
-        if (cur.kind != TK_INT) die("line %d: expected integer offset after 'at'", cur.line);
-        s->smem_offset = (int)cur.ival; advance();
+        if (cur.kind == TK_INT) {
+            s->smem_offset = (int)cur.ival;
+            advance();
+        } else {
+            /* dynamic expression: capture into smem_off_expr, skip bounds check */
+            s->smem_offset = -2;
+            parse_expr_into(s->smem_off_expr, sizeof(s->smem_off_expr));
+        }
     }
     /* optional 'swizzle=<bits>' */
     if (cur.kind == TK_ID && !strcmp(cur.str, "swizzle")) {
@@ -619,6 +625,10 @@ static void parse_tile_decl(int memspace) {
             if (end > smem_pool_size)
                 die("tile '%s' at offset %d overflows pool (%d bytes, tile needs %d)",
                     name, s->smem_offset, smem_pool_size, tile_bytes(s));
+        } else if (s->smem_offset == -2) {
+            if (!smem_pool_name[0])
+                die("tile '%s': 'at' requires a prior 'shared NAME[N]' pool declaration", name);
+            /* dynamic offset: bounds check skipped, user is responsible */
         } else {
             shared_bytes_used += tile_bytes(s);
             if (shared_bytes_used > BE->shared_bytes_limit)
