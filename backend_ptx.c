@@ -612,11 +612,14 @@ static void ptx_emit_pool(void) {
         die("pool: '%s' is not a shared tile", tname);
     int R = s->shape[0], C = s->shape[1];
 
-    const char *wfn, *id;
-    if      (!strcmp(op, "sum")) { wfn = "__reduce_add_sync"; id = "0.0f"; }
-    else if (!strcmp(op, "max")) { wfn = "__reduce_max_sync"; id = "(-3.402823466e+38f)"; }
-    else if (!strcmp(op, "min")) { wfn = "__reduce_min_sync"; id = "(3.402823466e+38f)"; }
+    /* CUDA __reduce_{add,max,min}_sync are int-only; for f32 emit a shfl_xor
+     * butterfly (5 steps for a 32-lane warp). */
+    const char *acc_op, *id;
+    if      (!strcmp(op, "sum")) { acc_op = "+";      id = "0.0f"; }
+    else if (!strcmp(op, "max")) { acc_op = "fmaxf";  id = "(-3.402823466e+38f)"; }
+    else if (!strcmp(op, "min")) { acc_op = "fminf";  id = "(3.402823466e+38f)"; }
     else die("pool: unknown op '%s' (sum/max/min)", op);
+    int is_max_min = strcmp(op, "sum") != 0;
 
     int along_cols = !strcmp(axis, "cols");
     out_indent(); emit("{\n"); indent_lvl++;
@@ -624,21 +627,28 @@ static void ptx_emit_pool(void) {
         out_indent(); emit("for (int __r = 0; __r < %d; __r++) {\n", R); indent_lvl++;
         out_indent(); emit("float __v = %s;\n", id);
         out_indent(); emit("for (int __c = threadIdx.x %% 32; __c < %d; __c += 32) ", C);
-        if      (!strcmp(op, "sum")) emit("__v += (float)%s[__r][__c];\n", tname);
-        else if (!strcmp(op, "max")) emit("__v = fmaxf(__v, (float)%s[__r][__c]);\n", tname);
-        else                         emit("__v = fminf(__v, (float)%s[__r][__c]);\n", tname);
-        out_indent(); emit("%s[__r] = %s(__activemask(), __v);\n", rname, wfn);
-        indent_lvl--; out_indent(); emit("}\n");
     } else {
         out_indent(); emit("for (int __c = 0; __c < %d; __c++) {\n", C); indent_lvl++;
         out_indent(); emit("float __v = %s;\n", id);
         out_indent(); emit("for (int __r = threadIdx.x %% 32; __r < %d; __r += 32) ", R);
-        if      (!strcmp(op, "sum")) emit("__v += (float)%s[__r][__c];\n", tname);
-        else if (!strcmp(op, "max")) emit("__v = fmaxf(__v, (float)%s[__r][__c]);\n", tname);
-        else                         emit("__v = fminf(__v, (float)%s[__r][__c]);\n", tname);
-        out_indent(); emit("%s[__c] = %s(__activemask(), __v);\n", rname, wfn);
-        indent_lvl--; out_indent(); emit("}\n");
     }
+    if (is_max_min)
+        emit("__v = %s(__v, (float)%s[__r][__c]);\n", acc_op, tname);
+    else
+        emit("__v += (float)%s[__r][__c];\n", tname);
+    /* butterfly warp-reduce on float */
+    for (int stride = 16; stride >= 1; stride /= 2) {
+        out_indent();
+        if (is_max_min)
+            emit("__v = %s(__v, __shfl_xor_sync(0xffffffffu, __v, %d));\n",
+                 acc_op, stride);
+        else
+            emit("__v %s= __shfl_xor_sync(0xffffffffu, __v, %d);\n",
+                 acc_op, stride);
+    }
+    out_indent();
+    emit("%s[%s] = __v;\n", rname, along_cols ? "__r" : "__c");
+    indent_lvl--; out_indent(); emit("}\n");
     indent_lvl--; out_indent(); emit("}\n");
 }
 

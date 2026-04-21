@@ -30,12 +30,8 @@ target_of() {
     esac
 }
 
-# Known-broken files (pre-existing bugs, separate issue)
-SKIP="examples/conv_arm.btile benchmark/gemm_msl.btile"
-
 for src in examples/*.btile benchmark/*.btile; do
     [ -f "$src" ] || continue
-    case " $SKIP " in *" $src "*) echo "SKIP       $src"; continue ;; esac
     set -- `target_of "$src"`
     BE=$1 EXT=$2
     # Key by full path to disambiguate examples/X.btile vs benchmark/X.btile

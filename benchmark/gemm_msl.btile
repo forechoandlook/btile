@@ -23,12 +23,10 @@ __kernel void gemm(
     shared tile<f16, 64, 32> sA at 0;
     shared tile<f16, 32, 64> sB at 8192;
 
-    reg tile<f32, 8, 8> acc = 0;
-
-    /* Each simdgroup owns a 8×8 output tile in the 64×64 block.
-     * 8 simdgroups: sg 0..7 cover rows 0..63, cols 0..63 in 8×8 chunks. */
-    i32 sg_row = (sg / 4) * 8;
-    i32 sg_col = (sg % 4) * 16;
+    /* 8 simdgroups M-partition: each sg owns 8 rows × 64 cols of output.
+     * Per-sg view of sA: 8 rows at byte offset sg*8*32*sizeof(f16) = sg*512. */
+    shared tile<f16, 8, 32> wA at (sg * 512);
+    reg tile<f32, 8, 64> acc = 0;
 
     for (i32 k = 0; k < K; k = k + 32) {
         /* Cooperative load: all 256 threads fill sA and sB */
@@ -41,14 +39,10 @@ __kernel void gemm(
             sB[r][c] = B[(k + r) * N + bn + c];
         }
         barrier();
-
-        /* Each simdgroup computes its 8×8 output tile using mma */
-        /* (btile mma emitter handles the 8×8 fragment loop internally) */
-        mma(acc, sA, sB);
-
+        mma(acc, wA, sB);
         barrier();
     }
 
-    /* Store: each simdgroup writes its 8×8 tile */
-    store(C + (bm + sg_row) * N + (bn + sg_col), N, acc);
+    /* Store: each simdgroup writes its 8 rows × 64 cols */
+    store(C + (bm + sg * 8) * N + bn, N, acc);
 }

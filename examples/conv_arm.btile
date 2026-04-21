@@ -37,8 +37,11 @@ __kernel void conv2d(
     shared tile<f32, 10, 10> patch;
     /* wt: 当前输入通道的权重 KH×KW */
     shared tile<f32, 3, 3> wt;
-    /* acc: 8×8 输出空间累积 */
-    reg tile<f32, 8, 8> acc = 0;
+    /* acc: 8×8 输出空间累积（shared tile → 直接 `name[r][c]` 索引） */
+    shared tile<f32, 8, 8> acc;
+    for (i32 r = 0; r < 8; r = r + 1)
+        for (i32 c = 0; c < 8; c = c + 1)
+            acc[r][c] = 0;
 
     for (i32 ic = 0; ic < C; ic = ic + 1) {
 
