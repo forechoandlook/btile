@@ -4,7 +4,7 @@
 
 RTX 4090 上用 btile 写的第一版 GEMM：**11.7 TFLOPS**，cuBLAS `cublasGemmEx` 是 **153 TFLOPS**。7.6% 的效率。
 
-三天之后，同一个 btile 前端、同一个 DSL 语法，只靠改 `.btile` 源码和修一个 btile 后端 bug：**132 TFLOPS，86.5%**。
+3次优化之后，同一个 btile 前端、同一个 DSL 语法，只靠改 `.btile` 源码和修一个 btile 后端 bug：**132 TFLOPS，86.5%**。
 
 这篇文章讲清楚两件事：
 
