@@ -1,0 +1,68 @@
+/* benchmark/gemm_128_k64_ptx.btile — 128×128 block tile, 4-warp M-partition,
+ * K-tile=64 (double vs previous 32).
+ *
+ * smem layout (K-tile=64, single buffer):
+ *   sA[128][64] at 0      = 16384 B
+ *   sB[ 64][128] at 16384 = 16384 B
+ *   total: 32768 B (32 KB)
+ *
+ * Arithmetic intensity: 2*128*128*64 / (16384+16384+65536) ≈ 21.3 ops/byte
+ * vs double-buf K=32: ~12.8 ops/byte
+ *
+ * async_copy granularity: 16 B = 8×f16.
+ *   sA: 128×64 f16 = 1024 chunks. 128 threads × 8 calls.
+ *       chunk c → row=c/8, col=(c%8)*8
+ *   sB: 64×128 f16 = 1024 chunks. 128 threads × 8 calls.
+ *       chunk c → row=c/16, col=(c%16)*8
+ *
+ * Grid: (N/128, M/128, 1), block: (128, 1, 1).
+ * Requires: M,N % 128 == 0, K % 64 == 0.
+ *
+ * Build:
+ *   ./btile -b ptx benchmark/gemm_128_k64_ptx.btile -o benchmark/gemm_128_k64_ptx_kernel.cu
+ *   nvcc -arch=sm_89 -O3 --use_fast_math \
+ *        benchmark/gemm_128_k64_ptx_driver.cu benchmark/gemm_128_k64_ptx_kernel.cu \
+ *        -lcublas -o benchmark/gemm_128_k64_ptx_bin
+ */
+__kernel void gemm(
+    global f16 *A,
+    global f16 *B,
+    global f32 *C,
+    i32 M, i32 N, i32 K)
+{
+    i32 bm = block_y() * 128;
+    i32 bn = block_x() * 128;
+    i32 tx = thread_x();
+    i32 wm = tx / 32;
+
+    shared smem[32768];
+    shared tile<f16, 128, 64> sA at 0;      /* 16384 B */
+    shared tile<f16,  64, 128> sB at 16384;  /* 16384 B */
+
+    /* per-warp A view: rows [wm*32, wm*32+32), 64 cols */
+    shared tile<f16, 32, 64> wA at (wm * 4096);
+
+    reg tile<f32, 32, 128> acc = 0;
+
+    for (i32 k = 0; k < K; k = k + 64) {
+        /* load sA[128][64]: 1024 chunks × 16B. 128 threads × 8 calls. */
+        for (i32 j = 0; j < 8; j = j + 1) {
+            i32 ch = tx * 8 + j;
+            i32 r = ch / 8, c = (ch % 8) * 8;
+            async_copy(&sA[r][c], A + (bm + r) * K + k + c, 16);
+        }
+        /* load sB[64][128]: 1024 chunks × 16B. 128 threads × 8 calls. */
+        for (i32 j = 0; j < 8; j = j + 1) {
+            i32 ch = tx * 8 + j;
+            i32 r = ch / 16, c = (ch % 16) * 8;
+            async_copy(&sB[r][c], B + (k + r) * N + bn + c, 16);
+        }
+        async_commit();
+        async_wait(0);
+        barrier();
+        mma(acc, wA, sB);
+        barrier();
+    }
+
+    store(C + (bm + wm * 32) * N + bn, N, acc);
+}
