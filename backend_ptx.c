@@ -329,13 +329,14 @@ static void ptx_emit_mma_from_reg(void) {
     out_indent(); emit("unsigned int _a[4], _b[4];\n");
     out_indent(); emit("(void)_lane;\n");
 
+    /* Loop order: for(mi) for(ki) { convert A once; for(ni) { load B; mma; } }
+     * D→A conversion depends on (mi,ki), hoisted out of ni. */
     out_indent();
     emit("for(int __mi=0;__mi<%d;__mi++)"
-         " for(int __ni=0;__ni<%d;__ni++)"
-         " for(int __ki=0;__ki<%d;__ki++) {\n", nR, nC, nK);
+         " for(int __ki=0;__ki<%d;__ki++) {\n", nR, nK);
     indent_lvl++;
 
-    /* D-format → A-format: interleave rows/cols per-lane */
+    /* D-format → A-format: interleave rows/cols per-lane (hoisted) */
     out_indent();
     emit("_a[0] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][0]))"
          " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][0][1])) << 16);\n",
@@ -352,6 +353,10 @@ static void ptx_emit_mma_from_reg(void) {
     emit("_a[3] = (unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][2]))"
          " | ((unsigned)__half_as_ushort(__float2half(%s[__mi][__ki][1][3])) << 16);\n",
          a_n, a_n);
+
+    /* inner ni loop: load B and do 2 mma */
+    out_indent(); emit("for(int __ni=0;__ni<%d;__ni++) {\n", nC);
+    indent_lvl++;
 
     /* Load B with ldmatrix.x4.trans (same as ptx_emit_mma) */
     out_indent(); emit("{\n"); indent_lvl++;
@@ -388,7 +393,8 @@ static void ptx_emit_mma_from_reg(void) {
                    "\"r\"(_b[%d]),\"r\"(_b[%d]));\n", nh*2, nh*2+1);
     }
 
-    indent_lvl--; out_indent(); emit("}\n"); /* mi/ni/ki loop */
+    indent_lvl--; out_indent(); emit("}\n"); /* __ni */
+    indent_lvl--; out_indent(); emit("}\n"); /* __mi/__ki */
     indent_lvl--; out_indent(); emit("}\n"); /* outer block */
 }
 
