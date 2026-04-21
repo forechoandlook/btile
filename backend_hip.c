@@ -188,13 +188,14 @@ static void hip_emit_mma(void) {
     out_indent(); emit("int _l = (int)(threadIdx.x %% %d);\n", HIP_WAVE);
     out_indent(); emit("int _lg = _l / 32, _ll = _l %% 32;\n");
 
+    /* Loop order: for mi { for ki { load A once ; for ni { load B ; mfma } } }
+     * A fragment depends on (mi, ki), hoisted out of ni to save nN-1 reloads. */
     out_indent();
     emit("for(int __mi=0;__mi<%d;__mi++)"
-         " for(int __ni=0;__ni<%d;__ni++)"
-         " for(int __ki=0;__ki<%d;__ki++) {\n", nM, nN, nK);
+         " for(int __ki=0;__ki<%d;__ki++) {\n", nM, nK);
     indent_lvl++;
 
-    /* A fragment: lane t holds A[mi*32 + t%32][ki*8 + (t/32)*4 + j] */
+    /* A fragment: lane t holds A[mi*32 + t%32][ki*8 + (t/32)*4 + j] (hoisted) */
     out_indent();
     emit("%s _af = {(%s)%s[__mi*32+_ll][__ki*8+_lg*4],"
                    "(%s)%s[__mi*32+_ll][__ki*8+_lg*4+1],"
@@ -205,6 +206,9 @@ static void hip_emit_mma(void) {
          dtype_hip(sa->dtype), a_n,
          dtype_hip(sa->dtype), a_n,
          dtype_hip(sa->dtype), a_n);
+
+    out_indent(); emit("for(int __ni=0;__ni<%d;__ni++) {\n", nN);
+    indent_lvl++;
 
     /* B fragment: lane t holds B[ki*8 + (t/32)*4 + j][ni*32 + t%32] */
     out_indent();
@@ -223,7 +227,8 @@ static void hip_emit_mma(void) {
     emit("%s[__mi][__ni] = %s(_af, _bf, %s[__mi][__ni], 0, 0, 0);\n",
          acc_n, rule->mma_fn, acc_n);
 
-    indent_lvl--; out_indent(); emit("}\n"); /* mi/ni/ki */
+    indent_lvl--; out_indent(); emit("}\n"); /* __ni */
+    indent_lvl--; out_indent(); emit("}\n"); /* __mi/__ki */
     indent_lvl--; out_indent(); emit("}\n"); /* outer block */
 }
 
