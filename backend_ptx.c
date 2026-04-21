@@ -1,3 +1,5 @@
+#include <stdlib.h>
+#include <string.h>
 /* backend_ptx.c — CUDA backend for btile.
  *
  * Emits CUDA C (.cu) targeting sm_89 (RTX 4090, Ada Lovelace).
@@ -195,6 +197,11 @@ static void ptx_emit_mma(void) {
 
     int nR = R / 16, nC = C / 16, nK = Kd / 16;
     (void)sa->shape[1]; (void)sb->shape[1]; /* strides handled inside ldmatrix addressing */
+
+    bt_stats.mma_count++;
+    bt_stats.mma_nR = nR; bt_stats.mma_nK = nK; bt_stats.mma_nC = nC;
+    bt_stats.ldmat_a += nR * nK;         /* hoisted out of ni: min-optimal */
+    bt_stats.ldmat_b += nR * nK * nC;    /* still inside ni */
 
     out_indent(); emit("{\n"); indent_lvl++;
     out_indent(); emit("int _lane = (int)(threadIdx.x %% 32);\n");
@@ -509,6 +516,8 @@ static void ptx_emit_async_copy(void) {
     expect(',', ",");
     char nb[64];    parse_expr_into(nb, sizeof(nb));
     expect(')', ")"); expect(';', ";");
+    bt_stats.async_copy_count++;
+    bt_stats.async_copy_bytes += atoi(nb);  /* best-effort for literal ints */
 
     out_indent(); emit("{\n"); indent_lvl++;
     out_indent(); emit("unsigned _daddr;\n");

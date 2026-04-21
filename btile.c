@@ -150,6 +150,8 @@ static int shared_bytes_used = 0;
 char smem_pool_name[64] = "";
 int  smem_pool_size     = 0;
 
+BtileStats bt_stats = {0};
+
 static void sym_reset_kernel(void) {
     n_syms = 0;
     scope_depth = 0;
@@ -554,6 +556,8 @@ static void parse_smem_pool(void) {
     shared_bytes_used += smem_pool_size;
     if (shared_bytes_used > BE->shared_bytes_limit)
         die("smem pool %d bytes exceeds limit %d", smem_pool_size, BE->shared_bytes_limit);
+    bt_stats.smem_bytes = smem_pool_size;
+    bt_stats.smem_dynamic = (smem_pool_size > 48 * 1024);
     out_indent();
     BE->smem_pool_decl(smem_pool_name, smem_pool_size);
 }
@@ -639,6 +643,7 @@ static void parse_tile_decl(int memspace) {
         BE->tile_shared_decl(s);
     } else if (memspace == MS_REG) {
         BE->tile_reg_decl(s, has_init, init_expr);
+        bt_stats.reg_tile_bytes += s->shape[0] * s->shape[1] * dtype_size(s->dtype);
         /* reg-pressure heuristic: warn when estimated live registers exceed
          * hardware limits.  Does not block compilation (user may spill). */
         {
@@ -845,11 +850,14 @@ static void parse_func(void) {
 
 /* ---- kernel -------------------------------------------------------- */
 
+static void dump_stats(void);
+
 static void parse_kernel(void) {
     expect(TK_KERNEL, "'__kernel'");
     expect(TK_VOID,   "'void'");
     if (cur.kind != TK_ID) die("line %d: expected kernel name", cur.line);
     char fname[64]; snprintf(fname, 64, "%s", cur.str); advance();
+    snprintf(bt_stats.kernel, sizeof(bt_stats.kernel), "%s", fname);
     expect('(', "(");
 
     sym_reset_kernel();
@@ -892,6 +900,31 @@ static void parse_kernel(void) {
     BE->kernel_epilogue();
     scope_leave();
     emit("\n");
+    dump_stats();
+    /* reset per-kernel counters for next kernel in same unit */
+    BtileStats zero = {0}; bt_stats = zero;
+}
+
+static void dump_stats(void) {
+    if (!bt_stats.kernel[0]) return;
+    fprintf(stderr, "btile [%s] kernel '%s': smem=%d%s",
+            BE->id, bt_stats.kernel, bt_stats.smem_bytes,
+            bt_stats.smem_dynamic ? "(dyn)" : "");
+    if (bt_stats.reg_tile_bytes)
+        fprintf(stderr, " reg=%dB/thr", bt_stats.reg_tile_bytes);
+    if (bt_stats.mma_count) {
+        int mn_a = bt_stats.mma_count * bt_stats.mma_nR * bt_stats.mma_nK;
+        int mn_b = bt_stats.mma_count * bt_stats.mma_nR * bt_stats.mma_nK * bt_stats.mma_nC;
+        fprintf(stderr, " mma=%d(R%d,K%d,C%d) ldA=%d%s ldB=%d%s",
+                bt_stats.mma_count, bt_stats.mma_nR, bt_stats.mma_nK, bt_stats.mma_nC,
+                bt_stats.ldmat_a, bt_stats.ldmat_a == mn_a ? " OK" : "!",
+                bt_stats.ldmat_b, bt_stats.ldmat_b == mn_b ? " OK" : "!");
+    }
+    if (bt_stats.async_copy_count)
+        fprintf(stderr, " async_copy=%dx(%dB)",
+                bt_stats.async_copy_count,
+                bt_stats.async_copy_count ? bt_stats.async_copy_bytes / bt_stats.async_copy_count : 0);
+    fprintf(stderr, "\n");
 }
 
 static void parse_unit(void) {

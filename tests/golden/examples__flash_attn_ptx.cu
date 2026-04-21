@@ -119,7 +119,12 @@ __shared__ alignas(16) char smem[28672];
             for (int __r = 0; __r < 16; __r++) {
                 float __v = (-3.402823466e+38f);
                 for (int __c = threadIdx.x % 32; __c < 64; __c += 32) __v = fmaxf(__v, (float)s_tg[__r][__c]);
-                s_max[__r] = __reduce_max_sync(__activemask(), __v);
+                __v = fmaxf(__v, __shfl_xor_sync(0xffffffffu, __v, 16));
+                __v = fmaxf(__v, __shfl_xor_sync(0xffffffffu, __v, 8));
+                __v = fmaxf(__v, __shfl_xor_sync(0xffffffffu, __v, 4));
+                __v = fmaxf(__v, __shfl_xor_sync(0xffffffffu, __v, 2));
+                __v = fmaxf(__v, __shfl_xor_sync(0xffffffffu, __v, 1));
+                s_max[__r] = __v;
             }
         }
 #line 66 "examples/flash_attn_ptx.btile"
@@ -176,7 +181,12 @@ __shared__ alignas(16) char smem[28672];
             for (int __r = 0; __r < 16; __r++) {
                 float __v = 0.0f;
                 for (int __c = threadIdx.x % 32; __c < 64; __c += 32) __v += (float)p_tg[__r][__c];
-                p_sum[__r] = __reduce_add_sync(__activemask(), __v);
+                __v += __shfl_xor_sync(0xffffffffu, __v, 16);
+                __v += __shfl_xor_sync(0xffffffffu, __v, 8);
+                __v += __shfl_xor_sync(0xffffffffu, __v, 4);
+                __v += __shfl_xor_sync(0xffffffffu, __v, 2);
+                __v += __shfl_xor_sync(0xffffffffu, __v, 1);
+                p_sum[__r] = __v;
             }
         }
 #line 89 "examples/flash_attn_ptx.btile"

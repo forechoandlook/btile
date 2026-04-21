@@ -21,6 +21,19 @@ cc / nvcc / hipcc / metal     编译二进制
 | `gemm_hip.btile` | AMD CDNA mfma | rocBLAS | (todo) |
 | `gemm_x86.btile` | x86 AVX2 f32 | OpenBLAS/MKL | `gemm_x86_driver.c` |
 
+## Stats 输出
+
+每次 `btile` 编译时都把 kernel 统计打到 stderr：
+
+```
+$ btile -b ptx benchmark/gemm_128x64_8w_db_ptx.btile -o k.cu
+btile [ptx] kernel 'gemm': smem=49152 reg=4096B/thr mma=2(R1,K4,C4) \
+    ldA=8 OK ldB=32 OK async_copy=6x(16B)
+```
+
+ldA/ldB 后的 `OK` 表示加载次数恰好是理论最小（mma 循环结构没冗余）；
+若显示 `!`，说明 emitter 有冗余 ldmatrix（典型 silent 性能 bug）。
+
 ## PTX 优化结果（RTX 4090, M=N=K=4096）
 
 | 版本 | TFLOPS | vs cuBLAS |

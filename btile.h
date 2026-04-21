@@ -155,6 +155,23 @@ extern const Backend *BE;
 extern char smem_pool_name[64];
 extern int  smem_pool_size;
 
+/* Stats counters — bumped by backend primitive emitters.  Printed to stderr
+ * at end of parse by main().  Catches silent "wrong loop order" style bugs:
+ * users read one line and see whether the generated code does redundant work. */
+typedef struct {
+    char kernel[64];
+    int  smem_bytes;        /* 'shared smem[N]' pool size */
+    int  smem_dynamic;      /* 1 if pool > 48KB on PTX (opt-in dynamic) */
+    int  reg_tile_bytes;    /* sum of reg-tile sizes per thread (rough proxy) */
+    int  mma_count;         /* number of mma() / mma_from_reg() calls */
+    int  mma_nR, mma_nK, mma_nC;   /* last mma: loop extents (fragments) */
+    int  ldmat_a;           /* effective ldmatrix-A calls per k-iter (nR*nK) */
+    int  ldmat_b;           /* effective ldmatrix-B calls per k-iter (nK*nC) */
+    int  async_copy_count;  /* number of async_copy calls (per-chunk, in loops) */
+    int  async_copy_bytes;  /* sum of their nbytes literals (if int) */
+} BtileStats;
+extern BtileStats bt_stats;
+
 const SimdMat *find_simd_mat(int dt, int r, int c);
 const MmaRule *find_mma_rule(int acc, int a, int b, int r, int k, int c);
 
