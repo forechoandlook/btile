@@ -19,7 +19,8 @@ __global__ void gemm(
 #line 35 "benchmark/gemm_128x64_8w_db_ptx.btile"
     int wm = tx / 32;
 #line 37 "benchmark/gemm_128x64_8w_db_ptx.btile"
-    __shared__ alignas(16) char smem[49152];
+    /* BTILE_SMEM_BYTES=49152 BTILE_SMEM_DYNAMIC=0 */
+__shared__ alignas(16) char smem[49152];
 #line 39 "benchmark/gemm_128x64_8w_db_ptx.btile"
     half (*sA0)[64] = (half (*)[64])(smem + 0);
 #line 40 "benchmark/gemm_128x64_8w_db_ptx.btile"
@@ -144,7 +145,7 @@ __global__ void gemm(
                 int _lane = (int)(threadIdx.x % 32);
                 unsigned int _a[4], _b[4];
                 (void)_lane;
-                for(int __mi=0;__mi<1;__mi++) for(int __ni=0;__ni<4;__ni++) for(int __ki=0;__ki<4;__ki++) {
+                for(int __mi=0;__mi<1;__mi++) for(int __ki=0;__ki<4;__ki++) {
                     {
                         unsigned _sa;
                         int _ar = __mi*16 + _lane%8 + ((_lane/8)%2)*8;
@@ -153,22 +154,24 @@ __global__ void gemm(
                         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                             : "=r"(_a[0]),"=r"(_a[1]),"=r"(_a[2]),"=r"(_a[3]) : "r"(_sa));
                     }
-                    {
-                        unsigned _sb;
-                        int _br = __ki*16 + _lane%8 + ((_lane/8)%2)*8;
-                        const half *_bptr = &sB0[_br][(((__ni*16 + (_lane/16)*8)) ^ (((_br) & 3) << 4))];
-                        asm("{ .reg .u64 t; cvta.to.shared.u64 t,%1; cvt.u32.u64 %0,t; }" : "=r"(_sb) : "l"(_bptr));
-                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
-                            : "=r"(_b[0]),"=r"(_b[1]),"=r"(_b[2]),"=r"(_b[3]) : "r"(_sb));
+                    for(int __ni=0;__ni<4;__ni++) {
+                        {
+                            unsigned _sb;
+                            int _br = __ki*16 + _lane%8 + ((_lane/8)%2)*8;
+                            const half *_bptr = &sB0[_br][(((__ni*16 + (_lane/16)*8)) ^ (((_br) & 3) << 4))];
+                            asm("{ .reg .u64 t; cvta.to.shared.u64 t,%1; cvt.u32.u64 %0,t; }" : "=r"(_sb) : "l"(_bptr));
+                            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
+                                : "=r"(_b[0]),"=r"(_b[1]),"=r"(_b[2]),"=r"(_b[3]) : "r"(_sb));
+                        }
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(acc[__mi][__ni][0][0]),"+f"(acc[__mi][__ni][0][1]),"+f"(acc[__mi][__ni][0][2]),"+f"(acc[__mi][__ni][0][3])
+                            : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[0]),"r"(_b[1]));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(acc[__mi][__ni][1][0]),"+f"(acc[__mi][__ni][1][1]),"+f"(acc[__mi][__ni][1][2]),"+f"(acc[__mi][__ni][1][3])
+                            : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[2]),"r"(_b[3]));
                     }
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                        : "+f"(acc[__mi][__ni][0][0]),"+f"(acc[__mi][__ni][0][1]),"+f"(acc[__mi][__ni][0][2]),"+f"(acc[__mi][__ni][0][3])
-                        : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[0]),"r"(_b[1]));
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                        : "+f"(acc[__mi][__ni][1][0]),"+f"(acc[__mi][__ni][1][1]),"+f"(acc[__mi][__ni][1][2]),"+f"(acc[__mi][__ni][1][3])
-                        : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[2]),"r"(_b[3]));
                 }
             }
         }
@@ -178,7 +181,7 @@ __global__ void gemm(
                 int _lane = (int)(threadIdx.x % 32);
                 unsigned int _a[4], _b[4];
                 (void)_lane;
-                for(int __mi=0;__mi<1;__mi++) for(int __ni=0;__ni<4;__ni++) for(int __ki=0;__ki<4;__ki++) {
+                for(int __mi=0;__mi<1;__mi++) for(int __ki=0;__ki<4;__ki++) {
                     {
                         unsigned _sa;
                         int _ar = __mi*16 + _lane%8 + ((_lane/8)%2)*8;
@@ -187,22 +190,24 @@ __global__ void gemm(
                         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3},[%4];"
                             : "=r"(_a[0]),"=r"(_a[1]),"=r"(_a[2]),"=r"(_a[3]) : "r"(_sa));
                     }
-                    {
-                        unsigned _sb;
-                        int _br = __ki*16 + _lane%8 + ((_lane/8)%2)*8;
-                        const half *_bptr = &sB1[_br][(((__ni*16 + (_lane/16)*8)) ^ (((_br) & 3) << 4))];
-                        asm("{ .reg .u64 t; cvta.to.shared.u64 t,%1; cvt.u32.u64 %0,t; }" : "=r"(_sb) : "l"(_bptr));
-                        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
-                            : "=r"(_b[0]),"=r"(_b[1]),"=r"(_b[2]),"=r"(_b[3]) : "r"(_sb));
+                    for(int __ni=0;__ni<4;__ni++) {
+                        {
+                            unsigned _sb;
+                            int _br = __ki*16 + _lane%8 + ((_lane/8)%2)*8;
+                            const half *_bptr = &sB1[_br][(((__ni*16 + (_lane/16)*8)) ^ (((_br) & 3) << 4))];
+                            asm("{ .reg .u64 t; cvta.to.shared.u64 t,%1; cvt.u32.u64 %0,t; }" : "=r"(_sb) : "l"(_bptr));
+                            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3},[%4];"
+                                : "=r"(_b[0]),"=r"(_b[1]),"=r"(_b[2]),"=r"(_b[3]) : "r"(_sb));
+                        }
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(acc[__mi][__ni][0][0]),"+f"(acc[__mi][__ni][0][1]),"+f"(acc[__mi][__ni][0][2]),"+f"(acc[__mi][__ni][0][3])
+                            : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[0]),"r"(_b[1]));
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(acc[__mi][__ni][1][0]),"+f"(acc[__mi][__ni][1][1]),"+f"(acc[__mi][__ni][1][2]),"+f"(acc[__mi][__ni][1][3])
+                            : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[2]),"r"(_b[3]));
                     }
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                        : "+f"(acc[__mi][__ni][0][0]),"+f"(acc[__mi][__ni][0][1]),"+f"(acc[__mi][__ni][0][2]),"+f"(acc[__mi][__ni][0][3])
-                        : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[0]),"r"(_b[1]));
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-                        : "+f"(acc[__mi][__ni][1][0]),"+f"(acc[__mi][__ni][1][1]),"+f"(acc[__mi][__ni][1][2]),"+f"(acc[__mi][__ni][1][3])
-                        : "r"(_a[0]),"r"(_a[1]),"r"(_a[2]),"r"(_a[3]),"r"(_b[2]),"r"(_b[3]));
                 }
             }
         }

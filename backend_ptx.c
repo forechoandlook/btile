@@ -98,7 +98,16 @@ static void ptx_kernel_epilogue(void) {
 }
 
 static void ptx_smem_pool_decl(const char *name, int bytes) {
-    emit("__shared__ alignas(16) char %s[%d];\n", name, bytes);
+    if (bytes > 48 * 1024) {
+        /* Opt-in dynamic smem for > 48 KB.  Driver must:
+         *   cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, N);
+         *   k<<<g, b, N>>>(...); */
+        emit("/* BTILE_SMEM_BYTES=%d BTILE_SMEM_DYNAMIC=1 */\n", bytes);
+        emit("extern __shared__ __align__(16) char %s[];\n", name);
+    } else {
+        emit("/* BTILE_SMEM_BYTES=%d BTILE_SMEM_DYNAMIC=0 */\n", bytes);
+        emit("__shared__ alignas(16) char %s[%d];\n", name, bytes);
+    }
 }
 
 static void ptx_tile_shared_decl(const Sym *s) {
@@ -192,26 +201,18 @@ static void ptx_emit_mma(void) {
     out_indent(); emit("unsigned int _a[4], _b[4];\n");
     out_indent(); emit("(void)_lane;\n");  /* suppress unused warning when nK==0 */
 
+    /* Loop order: for mi { for ki { LOAD A once ; for ni { LOAD B ; 2x mma } } }
+     * A is hoisted out of the ni loop because A[mi][ki] doesn't depend on ni,
+     * saving (nC - 1) × nK redundant ldmatrix A ops per warp per k-iter. */
     out_indent();
     emit("for(int __mi=0;__mi<%d;__mi++)"
-         " for(int __ni=0;__ni<%d;__ni++)"
-         " for(int __ki=0;__ki<%d;__ki++) {\n", nR, nC, nK);
+         " for(int __ki=0;__ki<%d;__ki++) {\n", nR, nK);
     indent_lvl++;
 
-    /* --- Load A (16×16 f16) with ldmatrix.x4 ---
-     * ldmatrix.sync.aligned.m8n8.x4 lane mapping (PTX ISA):
-     *   32 lanes → 4 m8n8 matrices.  Lane group g=l/8 provides matrix g.
-     *   Within group: lane l contributes row l%8 of its matrix.
-     *   Matrix layout for A[mi*16..mi*16+15][ki*16..ki*16+15]:
-     *     mat0 = A[mi*16+0..7][ki*16+0..7]  lanes 0..7   → row=l%8, col=ki*16+0
-     *     mat1 = A[mi*16+0..7][ki*16+8..15] lanes 8..15  → row=l%8, col=ki*16+8
-     *     mat2 = A[mi*16+8..15][ki*16+0..7] lanes 16..23 → row=l%8+8,col=ki*16+0
-     *     mat3 = A[mi*16+8..15][ki*16+8..15]lanes 24..31 → row=l%8+8,col=ki*16+8
-     *   So: _ar = mi*16 + l%8 + (l/16)*8,  col = ki*16 + ((l/8)%2)*8           */
+    /* --- Load A (16×16 f16) with ldmatrix.x4 --- (hoisted; runs nR*nK times) */
     out_indent();
     emit("{\n"); indent_lvl++;
-    out_indent();
-    emit("unsigned _sa;\n");
+    out_indent(); emit("unsigned _sa;\n");
     out_indent();
     emit("int _ar = __mi*16 + _lane%%8 + ((_lane/8)%%2)*8;\n");
     out_indent();
@@ -229,14 +230,12 @@ static void ptx_emit_mma(void) {
          " : \"r\"(_sa));\n");
     indent_lvl--; out_indent(); emit("}\n");
 
-    /* --- Load B (16×16 f16) with a single ldmatrix.x4.trans ---
-     * Lane mapping: lane l provides row = ki*16 + (l%8) + ((l/8)%2)*8,
-     * col base    = ni*16 + (l/16)*8.  The four 8×8 matrices land as
-     *   _b[0] = B[ki*16+0..7 ][ni*16+0..7 ]  (col-major after .trans)
-     *   _b[1] = B[ki*16+8..15][ni*16+0..7 ]
-     *   _b[2] = B[ki*16+0..7 ][ni*16+8..15]
-     *   _b[3] = B[ki*16+8..15][ni*16+8..15]
-     * so nh=0 mma uses {_b[0],_b[1]}, nh=1 mma uses {_b[2],_b[3]}. */
+    /* inner ni loop: load B and do 2 mma instructions */
+    out_indent();
+    emit("for(int __ni=0;__ni<%d;__ni++) {\n", nC);
+    indent_lvl++;
+
+    /* --- Load B (16×16 f16) with ldmatrix.x4.trans --- */
     out_indent();
     emit("{\n"); indent_lvl++;
     out_indent(); emit("unsigned _sb;\n");
@@ -274,7 +273,8 @@ static void ptx_emit_mma(void) {
                    "\"r\"(_b[%d]),\"r\"(_b[%d]));\n", nh*2, nh*2+1);
     }
 
-    indent_lvl--; out_indent(); emit("}\n"); /* mi/ni/ki loop */
+    indent_lvl--; out_indent(); emit("}\n"); /* __ni */
+    indent_lvl--; out_indent(); emit("}\n"); /* __mi / __ki */
     indent_lvl--; out_indent(); emit("}\n"); /* outer block */
 }
 
@@ -659,7 +659,7 @@ static const StmtPrim ptx_stmt_prims[] = {
 
 const Backend backend_ptx = {
     .id                 = "ptx",
-    .shared_bytes_limit = 48 * 1024,
+    .shared_bytes_limit = 99 * 1024,
     .simd_mats          = ptx_simd_mats,
     .mma_rules          = ptx_mma_rules,
     .expr_prims         = ptx_expr_prims,
