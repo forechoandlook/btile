@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
     cublasHandle_t handle; CUBLAS_CHECK(cublasCreate(&handle));
 
     float alpha = 1.0f, beta = 0.0f;
-    /* --- Benchmark: btile kernel — BM=32 BN=64 --- */
+    /* --- Benchmark: btile kernel — BM=32 BN=64, 4 warps --- */
     dim3 grid(N/64, M/32, 1), block(128, 1, 1);
     cudaEvent_t ev0, ev1;
     CUDA_CHECK(cudaEventCreate(&ev0));
